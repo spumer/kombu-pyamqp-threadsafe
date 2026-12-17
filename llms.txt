@@ -38,9 +38,10 @@
   The single lock that makes multi-thread publish/read safe, used
   identically in legacy and dedicated-drainer mode.
 - [Bounded pool slots: reservations, generations, and lazy placeholders](llms-full.txt#bounded-pool-slots-reservations-generations-and-lazy-placeholders)
-  The `free + in flight + leased == limit` invariant, `_cond` reservation
-  before channel I/O, generation checks at hand-out, stale-channel cleanup,
-  and why late releases never grow the pool past `limit`.
+  The `free + _in_flight + leased == limit` invariant, `_cond` reservation
+  before channel I/O, `_in_flight`-aware `setup()` so `resize()` during an
+  unfinished open holds the new limit, generation checks at hand-out, and
+  why late releases never grow the pool past `limit`.
 - [Lazy import of Producer/Simple*](llms-full.txt#lazy-import-of-producersimple-to-avoid-cycles)
   Why `producer.py`/`simple.py` are imported inside `KombuConnection`
   methods rather than at module top.
@@ -73,8 +74,8 @@
   `uv run poe lint|test|benchmark|fmt|docs`, `cz bump` for releases.
 - [Testing](llms-full.txt#testing)
   pytest config, RabbitMQ-backed fixtures, indirect parametrization for
-  both drainer modes, pool-refill unit and child-process integration
-  scenarios, and local verification status.
+  both drainer modes, pool-refill and mid-open `resize()` unit and
+  child-process integration scenarios, and local verification status.
 - [CI workflow](llms-full.txt#ci-workflow)
   GitHub Actions lint + Python 3.11-3.15 matrix with RabbitMQ Management
   and Toxiproxy services, AMQP probes on both proxies, and the

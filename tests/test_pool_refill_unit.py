@@ -1206,3 +1206,144 @@ def test__release_binding_fails__no_channel_is_leased(pool, monkeypatch):
         with pytest.raises(RuntimeError, match="release binding"):
             pool.acquire()
     _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)
+
+
+# ====================
+# Pool resize during an in-flight channel open
+# ====================
+
+
+def _capacity_with_reservations(pool):
+    """Queued, in-flight and leased slots of the current pool generation."""
+    return len(pool._resource.queue) + getattr(pool, "_in_flight", 0) + len(pool._dirty)
+
+
+def _pool_at_limit_one(monkeypatch):
+    """A live fake connection with a pool of one slot and no socket."""
+    connection = KombuConnection("amqp://")
+    connection._connection = FakeLowLevelConnection()
+    source = ChannelSource(connection)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    return connection, source, pool
+
+
+def _start_paused_acquire(pool, source):
+    """Starts an acquire in a thread that pauses after its slot was reserved."""
+    entered_open = threading.Event()
+    resume_open = threading.Event()
+    previous_hook = source.before_open
+
+    def pause_once():
+        source.before_open = previous_hook
+        entered_open.set()
+        if not resume_open.wait(timeout=2):
+            pytest.fail("timed out waiting for the test to resume the paused channel open")
+
+    source.before_open = pause_once
+    outcome = []
+
+    def acquire():
+        try:
+            outcome.append(pool.acquire(block=True, timeout=2))
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=acquire)
+    thread.start()
+    try:
+        if not entered_open.wait(timeout=1):
+            pytest.fail("acquire did not reach the paused channel open")
+    except BaseException:
+        resume_open.set()
+        thread.join(timeout=2)
+        raise
+    return thread, outcome, resume_open
+
+
+def test__acquire__resize_up_while_opening__holds_strict_limit_after_success(monkeypatch):
+    """Growing 1 -> 2 during the first open counts the reserved slot, not a free one."""
+    connection, source, pool = _pool_at_limit_one(monkeypatch)
+    thread, first, resume_open = _start_paused_acquire(pool, source)
+    try:
+        pool.resize(GROWN_LIMIT)
+        assert _capacity_with_reservations(pool) == GROWN_LIMIT
+    finally:
+        resume_open.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert len(first) == 1
+    first_channel = first[0]
+    assert isinstance(first_channel, FakeChannel)
+    assert first_channel.connection is connection._connection
+    assert _capacity_with_reservations(pool) == GROWN_LIMIT
+
+    with contextlib.ExitStack() as leases:
+        second_channel = leases.enter_context(pool.acquire(block=True, timeout=1))
+        assert second_channel is not first_channel
+        assert second_channel.connection is connection._connection
+        assert second_channel.is_usable()
+        assert len({id(first_channel), id(second_channel)}) == GROWN_LIMIT
+        assert _capacity_with_reservations(pool) == GROWN_LIMIT
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=False)
+
+    first_channel.release()
+    assert _capacity_with_reservations(pool) == GROWN_LIMIT
+    _assert_full_usable_capacity(pool, connection._connection, GROWN_LIMIT)
+
+
+def test__acquire__resize_up_then_open_fails__restores_both_slots_without_reconnect(monkeypatch):
+    """A failed first open after growing 1 -> 2 returns its slot to a full two-slot pool."""
+    connection, source, pool = _pool_at_limit_one(monkeypatch)
+    thread, first, resume_open = _start_paused_acquire(pool, source)
+    open_error = RecoverableConnectionError("broker unreachable")
+    try:
+        pool.resize(GROWN_LIMIT)
+        assert _capacity_with_reservations(pool) == GROWN_LIMIT
+        source.error = open_error
+    finally:
+        resume_open.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert first == [open_error]
+    assert pool.connection._connection is connection._connection
+    assert not pool._dirty
+    assert _only_placeholders(pool)
+    assert _capacity_with_reservations(pool) == GROWN_LIMIT
+    source.error = None
+    _assert_full_usable_capacity(pool, connection._connection, GROWN_LIMIT)
+
+
+def test__acquire__repeated_resize_up_with_two_opens__holds_final_limit_and_recovers_failed_open(
+    monkeypatch,
+):
+    """Growing 1 -> 2 -> 3 across two in-flight opens keeps three slots on success and failure."""
+    connection, source, pool = _pool_at_limit_one(monkeypatch)
+    first_thread, first, resume_first = _start_paused_acquire(pool, source)
+    second_error = RecoverableConnectionError("second open failed")
+    try:
+        pool.resize(GROWN_LIMIT)
+        second_thread, second, resume_second = _start_paused_acquire(pool, source)
+        try:
+            pool.resize(REGROWN_LIMIT)
+            assert _capacity_with_reservations(pool) == REGROWN_LIMIT
+            source.error = second_error
+        finally:
+            resume_second.set()
+            second_thread.join(timeout=2)
+        source.error = None
+    finally:
+        resume_first.set()
+        first_thread.join(timeout=2)
+
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    assert len(first) == 1
+    assert isinstance(first[0], FakeChannel)
+    assert second == [second_error]
+    assert _capacity_with_reservations(pool) == REGROWN_LIMIT
+    first[0].release()
+    _assert_full_usable_capacity(pool, connection._connection, REGROWN_LIMIT)

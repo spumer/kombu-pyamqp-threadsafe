@@ -54,6 +54,7 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
             f"Expect {KombuConnection.__qualname__}, given: {type(connection)}"
         )
         self._generation = 0
+        self._in_flight = 0
         self._bound_connection = getattr(connection, "_connection", None)
         self._closed: bool = False
         super().__init__(connection, limit=limit, **kwargs)
@@ -84,9 +85,23 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
             self._bound_connection = None
             self._reset_slots()
 
+    def setup(self) -> None:
+        # Во время Resource.__init__ атрибут _cond ещё не назначен, а not_empty
+        # уже создан вместе с LifoQueue. Добавляем напрямую: put_nowait() повторно
+        # взял бы тот же не реентерабельный mutex.
+        with self._resource.not_empty:
+            if self.limit:
+                queue = self._resource.queue
+                missing = self.limit - len(queue) - len(self._dirty) - self._in_flight
+                if missing > 0:
+                    for _ in range(missing):
+                        queue.append(self.new())
+                    self._resource.not_empty.notify_all()
+
     def _reset_slots(self) -> None:
         # Под _cond: ни одна выдача прежнего поколения не владеет новым местом.
         self._generation += 1
+        self._in_flight = 0
         self._dirty.clear()
         self._resource.queue.clear()
         if not self.closed and self.limit:
@@ -105,7 +120,9 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
                 raise RuntimeError("Acquire on closed pool")
             if not free:
                 raise self.LimitExceeded(self.limit)
-            return free.pop(), self._generation
+            item = free.pop()
+            self._in_flight += 1
+            return item, self._generation
 
     def _abort_reservation(self, channel, generation: int) -> None:
         """Return a slot whose hand-out failed before registration."""
@@ -115,6 +132,7 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
         finally:
             with self._cond:
                 if generation == self._generation and not self.closed:
+                    self._in_flight -= 1
                     self._resource.queue.append(self.new())
                     self._cond.notify()
 
@@ -167,6 +185,7 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
                     and prepared.connection is self.connection._connection
                     and prepared.is_usable()
                 ):
+                    self._in_flight -= 1
                     self._dirty.add(prepared)
                     return prepared
 

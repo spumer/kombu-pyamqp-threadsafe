@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from amqp import spec
+from amqp import RecoverableConnectionError, spec
 from amqp.exceptions import ConnectionForced
 from kombu import Producer
 from kombu.exceptions import ChannelLimitExceeded
@@ -442,6 +442,110 @@ def _broker_close_scenario(dsn, dedicated, credentials):
 def _dead_transport_scenario(dsn, dedicated, credentials):
     """Nothing asks the dead transport of the issue scenario for a Channel.Close frame."""
     _check_issue_scenario(dsn, dedicated, credentials, _require_no_close_frame_on_dead_transport)
+
+
+RESIZED_LIMIT = 2
+
+
+@contextmanager
+def _paused_first_open(pool, *, fail_with=None):
+    """Reserves the only slot in a worker thread and pauses its open until the block exits."""
+    original_prepare = pool.prepare
+    entered_open = threading.Event()
+    resume_open = threading.Event()
+    outcome = []
+
+    def paused_prepare(item):
+        entered_open.set()
+        if not resume_open.wait(timeout=ACQUIRE_TIMEOUT):
+            pytest.fail("timed out waiting to resume the paused channel open")
+        if fail_with is not None:
+            raise fail_with
+        return original_prepare(item)
+
+    def acquire():
+        try:
+            outcome.append(pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT))
+        except Exception as exc:
+            outcome.append(exc)
+
+    with patch.object(pool, "prepare", side_effect=paused_prepare):
+        thread = threading.Thread(target=acquire)
+        thread.start()
+        try:
+            if not entered_open.wait(timeout=ACQUIRE_TIMEOUT):
+                pytest.fail("first acquire did not reach the paused channel open")
+            yield outcome
+        finally:
+            resume_open.set()
+            thread.join(timeout=ACQUIRE_TIMEOUT)
+            if thread.is_alive():
+                pytest.fail("first acquire did not finish after the channel open was resumed")
+
+
+def _require_strict_limit_on_broker(pool, opened, *, already_held):
+    """Leases the remaining slots, sees RESIZED_LIMIT on the broker, and refuses one more."""
+    with ExitStack() as leases:
+        new_channels = [
+            leases.enter_context(pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT))
+            for _ in range(RESIZED_LIMIT - already_held)
+        ]
+        if len({id(channel) for channel in new_channels}) != len(new_channels):
+            pytest.fail("Two acquires handed out the same channel")
+        _wait_for_broker_state(opened, lambda ids: len(ids) == RESIZED_LIMIT)
+        try:
+            extra = pool.acquire(block=False)
+        except ChannelLimitExceeded:
+            pass
+        else:
+            extra.release()
+            pytest.fail(f"Non-blocking acquire beyond limit {RESIZED_LIMIT} succeeded")
+
+
+def _resize_during_open_scenario(dsn, dedicated, credentials, fail_open):
+    """Growing the pool 1 -> 2 while the first channel opens keeps exactly two slots."""
+    management = _management(*credentials)
+    assert management is not None
+    with _pooled_connection(dsn, dedicated, pool_size=1) as (connection, tag):
+        pool = connection.default_channel_pool
+        if pool is None or pool.limit != 1:
+            pytest.fail(f"Expected a pool of limit 1, got {pool!r}")
+        (name,) = _wait_for_broker_state(lambda: _broker_connection_names(management, tag), bool)
+        opened = partial(_broker_channel_ids, management, {name})
+        _wait_for_broker_state(opened, lambda ids: len(ids) == 0)
+
+        open_error = RecoverableConnectionError("simulated channel open failure")
+        with _paused_first_open(pool, fail_with=open_error if fail_open else None) as outcome:
+            pool.resize(RESIZED_LIMIT)
+
+        if fail_open:
+            if outcome != [open_error]:
+                pytest.fail(f"Expected the simulated open error, got {outcome}")
+            if connection._connection is None or not connection.connected:
+                pytest.fail("The live connection was lost after the simulated open failure")
+            _require_strict_limit_on_broker(pool, opened, already_held=0)
+        else:
+            if len(outcome) != 1 or isinstance(outcome[0], BaseException):
+                pytest.fail(f"First acquire failed: {outcome}")
+            first = outcome[0]
+            try:
+                _require_strict_limit_on_broker(pool, opened, already_held=1)
+            finally:
+                first.release()
+
+        if _slot_count(pool) != RESIZED_LIMIT or pool._dirty:
+            pytest.fail(f"Capacity drifted after leasing {RESIZED_LIMIT}: {_describe_pool(pool)}")
+
+
+@MODES
+@pytest.mark.parametrize("fail_open", [False, True], ids=["success", "open_error"])
+def test_pool_resize_during_first_open_holds_strict_limit(
+    rabbitmq_dsn, dedicated, management_credentials, fail_open
+):
+    """With RabbitMQ and Management, growing 1 -> 2 mid-open yields two channels and no third."""
+    _run_scenario(
+        _resize_during_open_scenario, rabbitmq_dsn, dedicated, management_credentials, fail_open
+    )
 
 
 @MODES
@@ -1090,6 +1194,7 @@ if __name__ == "__main__":
             _replace_without_collect_scenario,
             _heartbeat_loss_scenario,
             _mixed_cleanup_scenario,
+            _resize_during_open_scenario,
         )
     }
     try:
