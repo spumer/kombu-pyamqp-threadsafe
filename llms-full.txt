@@ -145,23 +145,29 @@ pool object and its `limit` slots (`default_channel_pool_size`). The pool
 tracks slot ownership by connection generation so late releases from a
 retired connection cannot shrink or grow the replacement pool.
 
-1. `KombuConnection.collect()` marks the low-level connection for teardown
-   and calls `self._connection.collect(close_pool_channels=True)` before
-   kombu's `collect()` drops the connection. It does not call
-   `pool.force_close_all(close_pool=False)` (whose `collect_resource()`
-   hook is empty in kombu 5.6.2).
-2. While the transport is still alive, `ThreadSafeConnection.collect()`
-   sends one raw `Channel.Close` frame (reply code 0) per pooled channel of
-   this connection — including channels already returned via `close()`,
-   which keep a `_pool_origin` weakref after `_channel_pool` is cleared.
-   Standalone channels and channel 0 are skipped. Frame-write errors
-   (`AMQPError`/`OSError`) are debug-logged and ignored; channel state is
-   untouched and `Channel.CloseOk` is never awaited — no thread could read
-   it there (the drainer is stopped, legacy readers hold `_transport_lock`).
-   With a dead transport no frames are sent; the broker drops the
-   connection's channels together with the socket.
-3. `ThreadSafeConnection.collect()` calls `pool._invalidate_connection(self)`
-   (via the `_pool_ref` weakref). `KombuConnection._connection_factory()`
+1. `KombuConnection.collect()` marks the low-level connection for teardown,
+   calls `self._connection._close_pool_channels()`, then argument-free
+   `self._connection.collect()`, and finally kombu's `collect()`, which drops
+   the connection. It skips `pool.force_close_all(close_pool=False)` (whose
+   `collect_resource()` hook is empty in kombu 5.6.2). A repeated `collect()`
+   before reconnect is a no-op (`_connection is None` or `_teardown_lock`
+   held): no connections, channels, or frames are created.
+2. While the transport is alive, `ThreadSafeConnection._close_pool_channels()`
+   sends one raw `Channel.Close` (reply code 0) per pooled channel — including
+   channels returned via `close()`, which keep a `_pool_origin` weakref after
+   `_channel_pool` is cleared. Standalone channels and channel 0 are skipped.
+   Liveness (`self.connected` and `self.channels is not None`) is re-checked
+   before each write: a write failure triggering nested `collect()` in the
+   `frame_writer` wrapper stops further sends, while an `AMQPError`/`OSError`
+   on a still-live transport is debug-logged and the loop continues. Channel
+   state is untouched and `Channel.CloseOk` is never awaited (the drainer is
+   stopped and legacy readers hold `_transport_lock`, so no thread could read
+   it). On a dead transport no frames are sent; the socket close drops them.
+3. `ThreadSafeConnection.collect(self)` idempotently stops the drainer and
+   calls `pool._invalidate_connection(self)` (via `_pool_ref`) before
+   `super().collect()`. Its upstream argument-free signature lets subclasses
+   override `collect(self)` unchanged; override exceptions (including their
+   own `TypeError`) propagate without retry. `KombuConnection._connection_factory()`
    also calls `pool._invalidate_connection(old)` before replacing a
    low-level connection on paths that bypass `collect()` (e.g. TCP reset or
    heartbeat loss). Invalidation ignores a non-current `old` connection,
@@ -186,6 +192,11 @@ pool: `_do_close_self()` calls `pool.force_close_all()` (`close_pool=True`
 by default), marking the pool closed and collecting its queued/leased
 channels; the next `default_channel_pool` access builds a fresh pool at
 the full `default_channel_pool_size`.
+
+After recovery, a saved `default_channel_pool` reference serves the full
+configured capacity `N` (`default_channel_pool_size`): `N` distinct usable
+channels of the new connection can be held concurrently in both drainer
+modes; the next non-blocking `acquire()` raises `ChannelLimitExceeded`.
 
 ## Key Patterns
 
@@ -325,8 +336,8 @@ thread-safe connection everywhere.
 - `ThreadSafeChannel` (`__init__.py`) → per-thread-bound `kombu.transport.pyamqp.Channel`; every socket-touching method wrapped in `channel_operation`; `_pool_origin` weakref remembers pool membership after `close()` detaches `_channel_pool`
 - `DrainGuard` (`__init__.py`) → legacy-path single-reader gate: one thread drains, others wait on a condition variable and inherit its result/exception
 - `ChannelCoordinator` / `ChannelOperation` (`__init__.py`) → tracks in-flight per-channel operations so `collect()` can wait for them to drain before nulling the connection
-- `ThreadSafeConnection` (`__init__.py`) → `amqp` Connection subclass; buffers inbound frames per channel, owns `_transport_lock`, starts/stops the optional `ConnectionDrainer`, branches `drain_events()` between legacy and drainer mode, `collect(*, close_pool_channels=False)` optionally sends one raw `Channel.Close` per pooled channel (matched via `channel_pool` or `_pool_origin`) while the transport is alive, then retires the pool via `_pool_ref._invalidate_connection(self)`
-- `KombuConnection` (`__init__.py`) → public `kombu.Connection` subclass; thread-safe `transport`/`connected`/`default_channel`/`default_channel_pool`, forked `ensure()` that avoids reconnect ping-pong, `_connection_factory()` that stops the outgoing drainer, invalidates the pool's old slots, and binds the replacement connection to the pool, `collect()` that requests `collect(close_pool_channels=True)` before dropping the connection, `_do_close_self()` that force-closes and drops the pool
+- `ThreadSafeConnection` (`__init__.py`) → `amqp` Connection subclass; buffers inbound frames per channel, owns `_transport_lock`, starts/stops the optional `ConnectionDrainer`, branches `drain_events()` between legacy and drainer mode, `_close_pool_channels()` sends one raw `Channel.Close` per pooled channel (matched via `channel_pool` or `_pool_origin`) while the transport stays live, and `collect(self)` keeps the upstream argument-free signature while stopping the drainer, retiring the pool via `_pool_ref._invalidate_connection(self)`, and calling `super().collect()`
+- `KombuConnection` (`__init__.py`) → public `kombu.Connection` subclass; thread-safe `transport`/`connected`/`default_channel`/`default_channel_pool`, forked `ensure()` that avoids reconnect ping-pong, `_connection_factory()` that stops the outgoing drainer, invalidates the pool's old slots, and binds the replacement connection to the pool, `collect()` that runs `_close_pool_channels()` then argument-free `collect()` on the low-level connection before dropping it, `_do_close_self()` that force-closes and drops the pool
 - `SharedPyamqpTransport` / `SharedPyamqpSSLTransport` (`__init__.py`) → transports whose `Connection` class is `ThreadSafeConnection`; registered under `shared+pyamqp`/`shared+amqp`/`shared+amqps` via `add_shared_amqp_transport()`, or applied globally via `monkeypatch_pyamqp_transport()`
 - `ConnectionDrainer` (`drainer.py`) → optional dedicated background thread; single socket reader when enabled, self-pipe wakeup, frame buffering (no dispatch), own heartbeat ticker, terminal-state signalling to waiters
 - `ConnectionClosedIntentionally` (`drainer.py`) → `amqp.exceptions.IrrecoverableConnectionError` subclass raised to `drain_events()` waiters on an intentional close, so kombu's `ensure()`/`Consumer` do not retry/reconnect
@@ -413,12 +424,14 @@ is a fork of kombu's implementation that snapshots `self._connection` before
 calling `fun` and only collects if the connection is still the one that saw
 the error.
 
-**Overriding `ThreadSafeConnection.collect()` without the new keyword.**
-`KombuConnection.collect()` calls
-`self._connection.collect(close_pool_channels=True)`; a subclass override
-with the old signature `collect(self)` raises `TypeError` during
-teardown. Solution: overrides must accept and forward
-`*, close_pool_channels: bool = False`.
+**Retrying `collect()` after catching `TypeError`.** Pool-channel close
+frames are sent by `ThreadSafeConnection._close_pool_channels()`, which
+`KombuConnection.collect()` calls before the argument-free
+`self._connection.collect()`. Subclasses overriding `collect(self)` need no
+signature change. Do not wrap `collect()` in `except TypeError` to retry
+with a different call shape: an override's own `TypeError` is a real bug
+that must reach the caller, and the override is already called once with
+no retry.
 
 **Confusing `ConnectionClosedIntentionally` with a real failure.** With the
 dedicated drainer, an application-initiated `close()`/`collect()` raises
@@ -532,14 +545,19 @@ enables `--exitfirst --failed-first`, doctest-modules, and writes
   a fake socket-pair transport (`FakeTransport`) — no broker needed.
   `tests/test_drainer_integration.py` / `test_drainer_reconnect.py` exercise
   it against a real broker.
-- `tests/test_pool_refill_unit.py` (36 tests) — pool slot arithmetic
+- `tests/test_pool_refill_unit.py` (40 tests) — pool slot arithmetic
   (free + in flight + leased), waiter wakeup on pool growth, generation replacement, stale
-  hand-out cleanup, reservation aborts, and the `close_pool_channels`
-  frame step of `collect()` against fakes; no broker needed.
-- `tests/test_pool_refill.py` (40 tests) — pool capacity after broker close,
+  hand-out cleanup, reservation aborts, `_close_pool_channels()` frame
+  writes against fakes, and public `KombuConnection.collect()` with an
+  unchanged `collect(self)` override (including repeated collect, the
+  override's own `TypeError` propagating once without retry, and nested
+  teardown on write loss); no broker needed.
+- `tests/test_pool_refill.py` (44 tests) — pool capacity after broker close,
   low-level teardown without `collect()`, live-transport `collect()`, failed
   close-frame writes, unreachable broker (Toxiproxy), TCP reset, heartbeat
-  loss, and concurrent publishers; runs in both `dedicated_drainer` modes.
+  loss, concurrent publishers, and full saved-pool capacity after outer
+  `collect()` on a `collect(self)` subclass (limits 1 and 3); runs in both
+  `dedicated_drainer` modes.
   Each scenario runs in a child process (`sys.executable -m
   tests.test_pool_refill <scenario>`) so a stuck lock or socket cannot wedge
   the suite; child exit code 77 propagates `pytest.skip`. Broker-side
@@ -568,11 +586,15 @@ enables `--exitfirst --failed-first`, doctest-modules, and writes
 
 Local verification (2026-12-15, uncommitted on `b1ef50e`): 267 ordinary
 tests including nine local formatter tests, plus 40 separate benchmarks.
-The 90 pool and reconnect tests passed with kombu 5.6.2 and 5.6.1. GitHub Actions has not run for this change.
+The pool and reconnect tests passed with kombu 5.6.2 and 5.6.1. On
+2026-12-17, `uv run pytest tests/test_pool_refill_unit.py
+tests/test_pool_refill.py` passed all 84 tests (40 unit + 44 RabbitMQ/
+Toxiproxy integration, no skips) with the external-`collect()`
+compatibility fix. GitHub Actions has not run for these uncommitted changes.
 
 The repo also tracks internal planning/competency notes under
 `project/frameworks/` and `project/research/` (an internal knowledge base
 for contributors); these are not part of the library's public API.
 
 ---
-*Generated by documentation-keeper on 2026-12-15, based on commit `b1ef50e` (docs: drainer is a per-connection background thread; close() stops it), including uncommitted working-tree changes for bounded channel-pool refill after reconnect and CI services*
+*Generated by documentation-keeper on 2026-12-17, based on commit `b1ef50e` (docs: drainer is a per-connection background thread; close() stops it), including uncommitted working-tree changes for bounded channel-pool refill after reconnect, external collect() compatibility, and CI services*

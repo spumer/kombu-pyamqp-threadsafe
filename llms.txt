@@ -21,8 +21,9 @@
   the heartbeat ticker, and the `ConnectionClosedIntentionally` signal path
   when `transport_options={"dedicated_drainer": True}`.
 - [Data Flow — intentional teardown and pool refill after reconnect](llms-full.txt#data-flow--intentional-teardown-and-pool-refill-after-reconnect)
-  How `collect()` closes pooled channels on a live transport, retires the
-  old connection generation into `lazy` placeholders, and refills slots on
+  How `collect()` closes pooled channels on a live transport while keeping
+  `ThreadSafeConnection.collect(self)` argument-free, retires the old
+  connection generation into `lazy` placeholders, and refills slots on
   the next `acquire()`; `close()` drops the pool instead.
 
 ## Key Patterns
@@ -55,9 +56,10 @@
   test env vars, and transport registration helpers.
 - [Common Pitfalls](llms-full.txt#common-pitfalls)
   Channel sharing across threads, self-pipe fd leaks, `os.fork()` safety,
-  reconnect ping-pong, `ConnectionClosedIntentionally` semantics, frame
-  fragmentation CPU spin, probing `connected` in `acquire()`, holding
-  `pool._cond` across I/O, `lazy.__eq__` side effects, and fixed-port tests.
+  reconnect ping-pong, why `collect()` must not retry on `TypeError`,
+  `ConnectionClosedIntentionally` semantics, frame fragmentation CPU spin,
+  probing `connected` in `acquire()`, holding `pool._cond` across I/O,
+  `lazy.__eq__` side effects, and fixed-port tests.
 - [Full Documentation](llms-full.txt)
   Complete project context — architecture, patterns, module
   responsibilities, configuration, pitfalls, development commands.

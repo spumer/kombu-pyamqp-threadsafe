@@ -28,8 +28,10 @@ from kombu.exceptions import ChannelLimitExceeded
 
 from kombu_pyamqp_threadsafe import (
     KombuConnection,
+    SharedPyamqpTransport,
     ThreadSafeChannel,
     ThreadSafeChannelPool,
+    ThreadSafeConnection,
 )
 from tests.test_rabbitmq_management import management as _management
 from toxiproxy_client import (
@@ -558,6 +560,76 @@ def test_collect_survives_a_failed_close_frame_write(rabbitmq_dsn, dedicated):
     _run_scenario(_failing_close_frame_scenario, rabbitmq_dsn, dedicated)
 
 
+class _PlainCollectLowLevelConnection(ThreadSafeConnection):
+    """Keeps the upstream ``collect(self)`` signature on top of ThreadSafeConnection."""
+
+    def collect(self):
+        return super().collect()
+
+
+class _PlainCollectTransport(SharedPyamqpTransport):
+    Connection = _PlainCollectLowLevelConnection
+
+
+class _PlainCollectKombuConnection(KombuConnection):
+    def get_transport_cls(self):
+        return _PlainCollectTransport
+
+
+def _plain_collect_cleanup_scenario(dsn, dedicated, pool_size):
+    """Outer collect() on a collect(self) subclass restores full capacity on the saved pool."""
+    with _PlainCollectKombuConnection(
+        dsn,
+        connect_timeout=2,
+        default_channel_pool_size=pool_size,
+        transport_options={
+            "dedicated_drainer": dedicated,
+            "confirm_publish": True,
+            "read_timeout": 2,
+            "write_timeout": 2,
+        },
+    ) as connection:
+        pool = connection.default_channel_pool
+        old = connection._connection
+        if not isinstance(old, _PlainCollectLowLevelConnection):
+            pytest.fail(f"Expected the collect(self) subclass, got {type(old)}")
+        with ExitStack() as leases:
+            for _ in range(pool_size):
+                leases.enter_context(pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT))
+            connection.collect()
+            if connection._connection is not None:
+                pytest.fail("Outer collect() did not detach the connection")
+            connection.collect()
+            if connection._connection is not None:
+                pytest.fail("Repeated outer collect() created a connection")
+
+        with ExitStack() as leases:
+            channels = [
+                leases.enter_context(pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT))
+                for _ in range(pool_size)
+            ]
+            if len({id(ch) for ch in channels}) != pool_size:
+                pytest.fail(f"Expected {pool_size} distinct channels, got duplicates")
+            if any(ch.connection is old or not ch.is_usable() for ch in channels):
+                pytest.fail("A channel from the collected connection was handed out")
+            try:
+                pool.acquire(block=False)
+            except ChannelLimitExceeded:
+                pass
+            else:
+                pytest.fail(f"Non-blocking acquire beyond limit {pool_size} succeeded")
+        _require_exact_capacity(pool, pool_size, connection._connection)
+
+
+@MODES
+@pytest.mark.parametrize("pool_size", [1, POOL_LIMIT], ids=["N1", "N3"])
+def test_saved_pool_restores_full_capacity_after_collect_with_plain_subclass(
+    rabbitmq_dsn, dedicated, pool_size
+):
+    """Unchanged collect(self) subclass detaches cleanly; the saved pool then serves N channels."""
+    _run_scenario(_plain_collect_cleanup_scenario, rabbitmq_dsn, dedicated, pool_size)
+
+
 def _unreachable_broker_scenario(dsn, dedicated, proxy_name):
     """The broker is unreachable while the pool replaces a dead channel at acquire."""
     client = ToxiproxyClient(
@@ -1010,6 +1082,7 @@ if __name__ == "__main__":
             _low_level_teardown_scenario,
             _live_transport_scenario,
             _failing_close_frame_scenario,
+            _plain_collect_cleanup_scenario,
             _unreachable_broker_scenario,
             _broker_channel_scenario,
             _force_closed_channel_scenario,

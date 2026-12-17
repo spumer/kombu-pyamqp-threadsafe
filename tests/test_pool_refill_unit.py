@@ -13,6 +13,7 @@ Slot arithmetic is read by counts. Pool items are never compared by value:
 """
 
 import contextlib
+import logging
 import threading
 import weakref
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from unittest.mock import Mock
 
 import pytest
 from amqp import RecoverableConnectionError, spec
+from amqp.exceptions import AMQPError
 from kombu.exceptions import ChannelLimitExceeded
 
 from kombu_pyamqp_threadsafe import (
@@ -30,6 +32,8 @@ from kombu_pyamqp_threadsafe import (
 )
 
 POOL_LIMIT = 3
+GROWN_LIMIT = 2
+REGROWN_LIMIT = 3
 CLOSE_FRAME = (spec.Channel.Close, "BsBB", (0, "", 0, 0))
 
 
@@ -204,6 +208,40 @@ def _bare_connection(events, *, transport, channels, drainer=None, connection_cl
     return connection
 
 
+class PlainCollectConnection(ThreadSafeConnection):
+    """A subclass that keeps the upstream ``collect(self)`` signature."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.collect_calls = 0
+
+    def collect(self):
+        self.collect_calls += 1
+        return super().collect()
+
+
+class RaisingCollectConnection(ThreadSafeConnection):
+    """A subclass whose own ``collect(self)`` body raises a TypeError."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.collect_calls = 0
+
+    def collect(self):
+        self.collect_calls += 1
+        raise TypeError("bug inside application collect")
+
+
+def _outer_connection(low_level, *, pool=None):
+    """Wire a low-level connection into KombuConnection without opening a socket."""
+    connection = KombuConnection("amqp://")
+    connection._transport = connection.create_transport()
+    connection._connection = low_level
+    if pool is not None:
+        _register_pool(connection, pool)
+    return connection
+
+
 @pytest.fixture
 def live_transport(events):
     """A transport whose socket is open: a frame can still be written through it."""
@@ -262,6 +300,227 @@ def _shape(pool):
     """Pool state as counts only."""
     queue = pool._resource.queue
     return len(queue), len(pool._dirty), sum(callable(item) for item in queue)
+
+
+# ====================
+# Pooled channel close frames and outer KombuConnection.collect()
+# ====================
+
+
+def test__collect__close_pool_channels_on_live_transport__one_close_frame_per_pool_channel(
+    events, live_transport
+):
+    """Each pooled channel gets exactly one Channel.Close with reply code 0, nobody else."""
+    pooled_a = RecordingChannel(events, pooled=True)
+    pooled_b = RecordingChannel(events, pooled=True)
+    standalone = RecordingChannel(events)
+    connection = _bare_connection(
+        events,
+        transport=live_transport,
+        channels={1: pooled_a, 2: pooled_b, 3: standalone},
+    )
+
+    connection._close_pool_channels()
+    connection.collect()
+
+    assert pooled_a.sent == [CLOSE_FRAME]
+    assert pooled_b.sent == [CLOSE_FRAME]
+    # Channels outside any pool and the connection itself are left alone.
+    assert standalone.sent == []
+    assert events == ["frame", "frame", "socket.close"]
+
+
+def test__collect__close_pool_channels__frames_precede_the_socket_close(events):
+    """The frames leave after the drainer stops and before the socket closes."""
+    pooled_a = RecordingChannel(events, pooled=True)
+    pooled_b = RecordingChannel(events, pooled=True)
+    connection = _bare_connection(
+        events,
+        transport=FakeTransport(events, connected=True),
+        channels={1: pooled_a, 2: pooled_b},
+        drainer=FakeDrainer(events),
+    )
+
+    connection._close_pool_channels()
+    assert events == ["drainer.stop", "frame", "frame"]
+
+    connection.collect()
+
+    assert events == ["drainer.stop", "frame", "frame", "drainer.stop", "socket.close"]
+
+
+def test__collect__close_pool_channels_on_dead_transport__no_close_frame(events, dead_transport):
+    """A dead transport has nowhere to write a frame to, so none is written."""
+    pooled = RecordingChannel(events, pooled=True)
+    connection = _bare_connection(events, transport=dead_transport, channels={1: pooled})
+
+    connection._close_pool_channels()
+    connection.collect()
+
+    assert pooled.sent == []
+    assert "frame" not in events
+
+
+def test__collect__without_close_pool_channels__no_close_frame(events, live_transport):
+    """Without the request the teardown stays frameless, transport alive or not."""
+    pooled = RecordingChannel(events, pooled=True)
+    connection = _bare_connection(events, transport=live_transport, channels={1: pooled})
+
+    connection.collect()
+
+    assert pooled.sent == []
+    assert "frame" not in events
+
+
+@pytest.mark.parametrize(
+    "write_error",
+    [OSError("broken pipe"), AMQPError("frame rejected")],
+    ids=["OSError", "AMQPError"],
+)
+def test__collect__close_frame_write_fails_on_first_channel__step_goes_on_and_nothing_raises(
+    events, live_transport, write_error, caplog
+):
+    """A failed write costs one channel its frame, not the rest of the teardown.
+
+    The failure reaches the debug log with the channel and the error.
+    """
+    failing = RecordingChannel(events, pooled=True, write_error=write_error)
+    following = RecordingChannel(events, pooled=True)
+    connection = _bare_connection(
+        events, transport=live_transport, channels={1: failing, 2: following}
+    )
+    caplog.set_level(logging.DEBUG, logger="kombu_pyamqp_threadsafe")
+
+    connection._close_pool_channels()
+    connection.collect()
+
+    assert failing.sent == []
+    assert following.sent == [CLOSE_FRAME]
+    assert events == ["frame", "socket.close"]
+    records = [record for record in caplog.records if record.name == "kombu_pyamqp_threadsafe"]
+    assert [(record.levelno, record.getMessage()) for record in records] == [
+        (logging.DEBUG, f"channel 1: close frame not sent during teardown: {write_error!r}")
+    ]
+
+
+def test__outer_collect__subclass_with_plain_collect_signature__closes_channels_and_detaches(
+    events, live_transport
+):
+    """KombuConnection.collect() works with an unchanged collect(self) override."""
+    pooled_a = RecordingChannel(events, pooled=True)
+    pooled_b = RecordingChannel(events, pooled=True)
+    low_level = _bare_connection(
+        events,
+        transport=live_transport,
+        channels={1: pooled_a, 2: pooled_b},
+        drainer=FakeDrainer(events),
+        connection_cls=PlainCollectConnection,
+    )
+    connection = _outer_connection(low_level)
+
+    connection.collect()
+
+    assert connection._connection is None
+    assert low_level.collect_calls >= 1
+    assert pooled_a.sent == [CLOSE_FRAME]
+    assert pooled_b.sent == [CLOSE_FRAME]
+    assert events == [
+        "drainer.stop",
+        "frame",
+        "frame",
+        "drainer.stop",
+        "socket.close",
+        "drainer.stop",
+    ]
+
+
+def test__outer_collect__repeated_before_reconnect__no_new_frames_or_channels(
+    events, live_transport, monkeypatch
+):
+    """A second collect() before reconnect sends no frames and opens no channels."""
+    pooled = RecordingChannel(events, pooled=True)
+    low_level = _bare_connection(
+        events,
+        transport=live_transport,
+        channels={1: pooled},
+        connection_cls=PlainCollectConnection,
+    )
+    source = ChannelSource()
+    connection = _outer_connection(low_level)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=2))
+
+    connection.collect()
+    calls_after_first = low_level.collect_calls
+    events_after_first = list(events)
+
+    connection.collect()
+
+    assert connection._connection is None
+    assert low_level.collect_calls == calls_after_first
+    assert events == events_after_first
+    assert pooled.sent == [CLOSE_FRAME]
+    assert source.opened == []
+    assert _only_placeholders(pool)
+
+
+def test__outer_collect__subclass_collect_raises_own_type_error__propagates_without_retry(
+    events, live_transport
+):
+    """A TypeError raised inside collect(self) reaches the caller; there is no retry."""
+    low_level = _bare_connection(
+        events, transport=live_transport, channels={}, connection_cls=RaisingCollectConnection
+    )
+    connection = _outer_connection(low_level)
+
+    with pytest.raises(TypeError, match="bug inside application collect"):
+        connection.collect()
+
+    assert low_level.collect_calls == 1
+
+
+def test__outer_collect__write_loss_triggers_nested_collect__remaining_channels_not_written(
+    events, monkeypatch
+):
+    """An OSError in the real frame_writer closes the socket via nested collect(); no more frames."""
+    transport = FakeTransport(events, connected=True)
+    first = RecordingChannel(events, pooled=True)
+    second = RecordingChannel(events, pooled=True)
+    low_level = _bare_connection(
+        events,
+        transport=transport,
+        channels={1: first, 2: second},
+        connection_cls=PlainCollectConnection,
+    )
+    source = ChannelSource()
+    connection = _outer_connection(low_level)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=2))
+    writes = []
+
+    def broken_write(*args):
+        writes.append(args)
+        transport.connected = False
+        raise BrokenPipeError("broken pipe")
+
+    low_level.frame_writer = broken_write
+    writer = low_level.frame_writer
+    assert writer is not None
+    first.send_method = Mock(
+        side_effect=lambda sig, argsig, args, **kwargs: writer(1, 1, sig, args, None)
+    )
+    second.send_method = Mock(
+        side_effect=lambda sig, argsig, args, **kwargs: writer(1, 2, sig, args, None)
+    )
+
+    connection.collect()
+
+    assert connection._connection is None
+    assert len(writes) == 1
+    assert second.send_method.call_count == 0
+    assert "socket.close" in events
+    assert source.opened == []
+    assert _only_placeholders(pool)
 
 
 # ====================
@@ -711,6 +970,49 @@ def test__late_and_repeated_release_from_retired_generation__new_generation_capa
         assert all(ch.connection is new and ch in pool._dirty for ch in current)
 
     _assert_full_usable_capacity(pool, new, 2)
+
+
+# ====================
+# ThreadSafeConnection.collect(): origin flag and real frame writer
+# ====================
+
+
+def test__collect__channel_detached_by_close__still_gets_close_frame(events, live_transport):
+    """close() detaches the return binding before returning; collect() still sees a pool channel."""
+    pool = ThreadSafeChannelPool(KombuConnection("amqp://"), limit=1)
+    connection = _bare_connection(events, transport=live_transport, channels={})
+    channel = _real_channel(connection, pool)
+    channel.close()
+    assert channel.channel_pool is None
+
+    connection._close_pool_channels()
+    connection.collect()
+
+    assert isinstance(channel, _ObservedChannel)
+    assert channel.sent == [CLOSE_FRAME]
+
+
+def test__real_frame_writer_failure_during_close__cleanup_finishes_without_waiting(events):
+    """A socket error inside the real frame_writer wrapper triggers nested collect() and finishes."""
+    transport = FakeTransport(events, connected=True)
+    connection = _bare_connection(events, transport=transport, channels={})
+    connection._drainer = None
+
+    def broken_write(*args, **kwargs):
+        transport.connected = False
+        raise BrokenPipeError("broken pipe")
+
+    connection.frame_writer = broken_write
+    pooled = RecordingChannel(events, pooled=True)
+    writer = connection.frame_writer
+    assert writer is not None
+    pooled.send_method = Mock(side_effect=lambda sig, argsig, args, **kwargs: writer(1, 1, sig, args, None))
+    connection.channels = {0: connection, 1: pooled}
+
+    connection._close_pool_channels()
+    connection.collect()
+
+    assert "socket.close" in events
 
 
 # ====================

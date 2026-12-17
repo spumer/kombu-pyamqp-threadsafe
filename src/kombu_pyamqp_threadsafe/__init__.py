@@ -827,37 +827,38 @@ class ThreadSafeConnection(kombu.transport.pyamqp.Connection):
         with self._transport_lock:
             return super().blocking_read(timeout=timeout)
 
-    def collect(self, *, close_pool_channels: bool = False):
+    def _close_pool_channels(self):
         if self._drainer is not None:
             # Stopped before the lock, not under it: stop() only touches its
             # own _lifecycle_lock and joins the drainer thread, never
             # _transport_lock, so ordering here is about not leaving a
             # background reader looking at _transport mid-teardown, not
-            # about avoiding a deadlock.
+            # about avoiding a deadlock. stop() is safe to call again from
+            # collect().
             self._drainer.stop()
 
         with self._transport_lock:
-            # Pool channels are asked to close on request only: this method
-            # also runs on its own, from the frame writer after a failed
-            # write and once the connection itself has been closed. A channel
-            # frame sent from there is useless at best, and a failing one
-            # calls this method again. Only while the transport is alive: a
-            # closed socket has nothing to write to, and the broker drops the
-            # channels of a closed connection with it.
+            # Called only by the outer teardown, while the socket is still
+            # open: the frame writer and failure paths call collect() directly,
+            # where writing channel frames is useless at best, and a failing
+            # one calls collect() again.
             #
             # No thread can read the broker's CloseOk here: the drainer is
             # stopped, and a legacy reader holds this lock while it reads. The
             # frame is raw on purpose, so the channel state stays as it is:
-            # Channel.close() would wait for that reply. The channels are
-            # snapshotted: a failed write tears the connection down inside the
-            # frame writer, which empties self.channels.
-            if close_pool_channels and self.connected and self.channels is not None:
-                for channel_id, channel in list(self.channels.items()):
+            # Channel.close() would wait for that reply.
+            if self.connected and self.channels is not None:
+                channels = list(self.channels.items())
+                for channel_id, channel in channels:
                     if (
                         channel is self
                         or (channel.channel_pool is None and getattr(channel, "_pool_origin", None) is None)
                     ):
                         continue
+                    # A failed write tears the connection down inside the frame
+                    # writer, so the next channel would write to a closed socket.
+                    if not self.connected or self.channels is None:
+                        break
                     try:
                         channel.send_method(spec.Channel.Close, "BsBB", (0, "", 0, 0))
                     except (AMQPError, OSError) as exc:
@@ -869,6 +870,17 @@ class ThreadSafeConnection(kombu.transport.pyamqp.Connection):
                             channel_id,
                             exc,
                         )
+
+    def collect(self):
+        if self._drainer is not None:
+            # Stopped before the lock, not under it: stop() only touches its
+            # own _lifecycle_lock and joins the drainer thread, never
+            # _transport_lock, so ordering here is about not leaving a
+            # background reader looking at _transport mid-teardown, not
+            # about avoiding a deadlock.
+            self._drainer.stop()
+
+        with self._transport_lock:
             pool_ref = getattr(self, "_pool_ref", None)
             pool = pool_ref() if pool_ref is not None else None
             if pool is not None:
@@ -1439,7 +1451,10 @@ class KombuConnection(kombu.Connection):
                 # object and closes the socket, and no channel can be reached
                 # after that. ThreadSafeConnection.collect() also retires the
                 # pool's slots of this connection, waking any blocked acquirers.
-                self._connection.collect(close_pool_channels=True)
+                # collect() is called without arguments because subclasses may
+                # keep the upstream collect(self) signature.
+                self._connection._close_pool_channels()
+                self._connection.collect()
                 super().collect(*args, **kwargs)
         finally:
             self._teardown_lock.release()
