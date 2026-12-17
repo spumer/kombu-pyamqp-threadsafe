@@ -20,6 +20,10 @@
   ASCII diagram of the self-pipe wakeup, frame buffering without dispatch,
   the heartbeat ticker, and the `ConnectionClosedIntentionally` signal path
   when `transport_options={"dedicated_drainer": True}`.
+- [Data Flow — intentional teardown and pool refill after reconnect](llms-full.txt#data-flow--intentional-teardown-and-pool-refill-after-reconnect)
+  How `collect()` closes pooled channels on a live transport, retires the
+  old connection generation into `lazy` placeholders, and refills slots on
+  the next `acquire()`; `close()` drops the pool instead.
 
 ## Key Patterns
 
@@ -32,6 +36,10 @@
 - [_transport_lock serializes socket access](llms-full.txt#_transport_lock-serializes-all-socket-access-in-both-modes)
   The single lock that makes multi-thread publish/read safe, used
   identically in legacy and dedicated-drainer mode.
+- [Bounded pool slots: reservations, generations, and lazy placeholders](llms-full.txt#bounded-pool-slots-reservations-generations-and-lazy-placeholders)
+  The `free + in flight + leased == limit` invariant, `_cond` reservation
+  before channel I/O, generation checks at hand-out, stale-channel cleanup,
+  and why late releases never grow the pool past `limit`.
 - [Lazy import of Producer/Simple*](llms-full.txt#lazy-import-of-producersimple-to-avoid-cycles)
   Why `producer.py`/`simple.py` are imported inside `KombuConnection`
   methods rather than at module top.
@@ -43,12 +51,13 @@
   `drainer.py`, `producer.py`, `simple.py`, and test/benchmark support.
 - [Configuration](llms-full.txt#configuration)
   `transport_options` (including `dedicated_drainer`),
-  `default_channel_pool_size`, debug env var, transport registration
-  helpers (`add_shared_amqp_transport`, `monkeypatch_pyamqp_transport`).
+  `default_channel_pool_size`, debug env var, RabbitMQ/Management/Toxiproxy
+  test env vars, and transport registration helpers.
 - [Common Pitfalls](llms-full.txt#common-pitfalls)
   Channel sharing across threads, self-pipe fd leaks, `os.fork()` safety,
-  reconnect ping-pong, `ConnectionClosedIntentionally` semantics, and the
-  frame-fragmentation CPU-spin fix.
+  reconnect ping-pong, `ConnectionClosedIntentionally` semantics, frame
+  fragmentation CPU spin, probing `connected` in `acquire()`, holding
+  `pool._cond` across I/O, `lazy.__eq__` side effects, and fixed-port tests.
 - [Full Documentation](llms-full.txt)
   Complete project context — architecture, patterns, module
   responsibilities, configuration, pitfalls, development commands.
@@ -61,8 +70,13 @@
 - [Commands](llms-full.txt#commands)
   `uv run poe lint|test|benchmark|fmt|docs`, `cz bump` for releases.
 - [Testing](llms-full.txt#testing)
-  pytest config, RabbitMQ-backed fixtures, indirect parametrization to
-  exercise the dedicated-drainer path, markers, coverage scope.
+  pytest config, RabbitMQ-backed fixtures, indirect parametrization for
+  both drainer modes, pool-refill unit and child-process integration
+  scenarios, and local verification status.
+- [CI workflow](llms-full.txt#ci-workflow)
+  GitHub Actions lint + Python 3.11-3.15 matrix with RabbitMQ Management
+  and Toxiproxy services, AMQP probes on both proxies, and the
+  explicit note that Actions has not been run for the uncommitted change.
 
 ## Optional
 

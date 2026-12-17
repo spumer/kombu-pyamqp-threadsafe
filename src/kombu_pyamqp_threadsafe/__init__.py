@@ -21,7 +21,8 @@ import kombu.simple
 import kombu.transport
 import kombu.transport.pyamqp
 from amqp import RecoverableConnectionError, spec
-from amqp.exceptions import RecoverableChannelError
+from amqp.exceptions import AMQPError, RecoverableChannelError
+from kombu.utils.functional import lazy
 
 from kombu_pyamqp_threadsafe.drainer import (
     DEDICATED_DRAINER_OPTION,
@@ -52,53 +53,191 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
         assert isinstance(connection, KombuConnection), (
             f"Expect {KombuConnection.__qualname__}, given: {type(connection)}"
         )
+        self._generation = 0
+        self._bound_connection = getattr(connection, "_connection", None)
+        self._closed: bool = False
         super().__init__(connection, limit=limit, **kwargs)
+        # LifoQueue использует один mutex для not_empty и очереди. Внутри него нельзя
+        # повторно брать блокировку через get/put или открывать каналы.
+        self._cond = self._resource.not_empty
 
     @property
     def closed(self) -> bool:
         return self._closed or self.connection is None
 
-    def setup(self):
-        """Fill empty pool up to self.limit, if it's possible (limit is not None)"""
-        # kombu.Resource use Queue internal lock to sync threads when they acquire resource from pool.
-        # Instead, filling pool lazily when you need a new object kombu fill it on init.
-        # This prevents locking and simplifies pool internals, but expensive
-        super().setup()
+    def _bind_connection(self, low_level_connection) -> None:
+        with self._cond:
+            self._bound_connection = low_level_connection
+
+    def _invalidate_connection(self, low_level_connection=None) -> None:
+        """Retire every slot of the outgoing connection in one step.
+
+        Late releases of its channels find no entry in _dirty and cannot
+        change the capacity of the replacement connection.
+        """
+        with self._cond:
+            if (
+                low_level_connection is not None
+                and low_level_connection is not self._bound_connection
+            ):
+                return
+            self._bound_connection = None
+            self._reset_slots()
+
+    def _reset_slots(self) -> None:
+        # Под _cond: ни одна выдача прежнего поколения не владеет новым местом.
+        self._generation += 1
+        self._dirty.clear()
+        self._resource.queue.clear()
+        if not self.closed and self.limit:
+            for _ in range(self.limit):
+                self._resource.queue.append(self.new())
+        self._cond.notify_all()
+
+    def _reserve_slot(
+        self, block: bool, timeout: "float | None"
+    ) -> "tuple[typing.Any, int]":
+        with self._cond:
+            free = self._resource.queue
+            if block and not free:
+                self._cond.wait_for(lambda: free or self.closed, timeout)
+            if self.closed:
+                raise RuntimeError("Acquire on closed pool")
+            if not free:
+                raise self.LimitExceeded(self.limit)
+            return free.pop(), self._generation
+
+    def _abort_reservation(self, channel, generation: int) -> None:
+        """Return a slot whose hand-out failed before registration."""
+        try:
+            if channel is not None:
+                self._discard_stale_channel(channel)
+        finally:
+            with self._cond:
+                if generation == self._generation and not self.closed:
+                    self._resource.queue.append(self.new())
+                    self._cond.notify()
+
+    def _discard_stale_channel(self, channel) -> None:
+        """Dispose of a channel that must not be handed out or returned to the new pool."""
+        if channel.connection is self.connection._connection and channel.is_usable():
+            # close() only returns the channel to the pool, where an unregistered
+            # channel is ignored; force_close() actually closes it on the broker.
+            channel.force_close()
+        else:
+            channel.collect()
 
     def acquire(self, block: bool = False, timeout: "float | None" = None) -> "ThreadSafeChannel":
-        channel: ThreadSafeChannel = super().acquire(block=block, timeout=timeout)
-        channel.change_owner(threading.get_ident())
+        if self.closed:
+            raise RuntimeError("Acquire on closed pool")
+        # Do not probe self.connection.connected here: its drain_events() call
+        # would consume Connection.Close(320) before the caller's ensure() sees
+        # it. Channel opening goes through KombuConnection.channel(), which
+        # reconnects a missing or dead low-level connection under its lock.
+        if self.connection._connection is None:
+            self.connection._ensure_connection(max_retries=1, reraise_as_library_errors=False)
 
+        if not self.limit:
+            channel = self.prepare(self.new())
+            try:
+                channel.change_owner(threading.get_ident())
+                self._install_release(channel)
+            except BaseException:
+                self._discard_stale_channel(channel)
+                raise
+            return channel
+
+        return self._acquire_bounded(block=block, timeout=timeout)
+
+    def _acquire_bounded(self, block: bool, timeout: "float | None") -> "ThreadSafeChannel":
+        for attempt in (0, 1):
+            item, generation = self._reserve_slot(block=block, timeout=timeout)
+            prepared: ThreadSafeChannel | None = None
+            try:
+                prepared = self.prepare(item)
+                prepared.change_owner(threading.get_ident())
+                self._install_release(prepared)
+            except BaseException:
+                self._abort_reservation(prepared, generation)
+                raise
+
+            with self._cond:
+                if (
+                    generation == self._generation
+                    and prepared.connection is self.connection._connection
+                    and prepared.is_usable()
+                ):
+                    self._dirty.add(prepared)
+                    return prepared
+
+            # A reservation whose own channel opening established the replacement
+            # landed on the new connection after the factory bumped the generation:
+            # take one fresh reservation there instead of failing the caller.
+            on_current = prepared.connection is self.connection._connection
+            self._abort_reservation(prepared, generation)
+            if attempt or not on_current or self.closed:
+                break
+        raise RecoverableConnectionError("connection replaced while acquiring channel")
+
+    def _install_release(self, channel: "ThreadSafeChannel") -> None:
         # support ThreadSafeChannel interface
         def release(close_unbound: bool = False):
             self.release(channel)
 
         channel.release = release  # type: ignore[assignment]
 
-        return channel
-
-    def prepare(self, channel: "ThreadSafeChannel") -> "ThreadSafeChannel":
-        channel = super().prepare(channel)
-        channel._bind_to_pool(self)
-        return channel
+    def prepare(self, channel: "ThreadSafeChannel | lazy") -> "ThreadSafeChannel":
+        prepared = typing.cast(ThreadSafeChannel, super().prepare(channel))
+        # A dead channel can sit in the queue: a connection teardown leaves the
+        # free ones where they are. It is replaced at hand-out, the one moment
+        # its slot is already out of the queue. Searching the queue for dead
+        # channels is no alternative: comparing items by value evaluates a
+        # placeholder and opens its channel, and scanning by identity under the
+        # queue mutex blocks concurrent teardown in force_close_all().
+        if not prepared.is_usable():
+            prepared = self.connection.channel()
+        prepared._bind_to_pool(self)
+        return prepared
 
     def release(self, resource: "ThreadSafeChannel"):
-        if not resource.is_usable():
-            if self.limit:
-                self._dirty.discard(resource)
+        if not self.limit:
+            if resource.connection is not None:
+                resource.force_close()
             return
 
-        if self.limit:
+        with self._cond:
             try:
                 self._dirty.remove(resource)
             except KeyError:
-                # prevent twice release
-                pass
+                # Not leased in the active generation: a free channel, a repeated
+                # release, or a late return from a retired connection. Adding a
+                # placeholder here would grow the pool past its limit.
+                return
+            if resource.is_usable() and resource.connection is self.connection._connection:
+                self._resource.queue.append(resource)
             else:
-                self._resource.put_nowait(resource)
-                self.release_resource(resource)
-        else:
-            self.close_resource(resource)
+                # The channel died with its connection and cannot be reused:
+                # its slot goes to a placeholder, which opens a channel once a
+                # connection is back.
+                self._resource.queue.append(self.new())
+            self._cond.notify()
+
+    def force_close_all(self, close_pool: bool = True) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = close_pool
+            if close_pool:
+                self._bound_connection = None
+            items = [*self._dirty, *self._resource.queue]
+            self._reset_slots()
+        for item in items:
+            if callable(item):
+                continue
+            if close_pool:
+                item.collect()
+            else:
+                self._discard_stale_channel(item)
 
 
 ChannelPool = ThreadSafeChannelPool
@@ -110,13 +249,16 @@ class ThreadSafeChannel(kombu.transport.pyamqp.Channel):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._owner_ident = threading.get_ident()
-        self._channel_pool: weakref.ReferenceType[ThreadSafeChannel] | None = None
+        self._channel_pool: weakref.ReferenceType[ThreadSafeChannelPool] | None = None
+        # Survives close()/collect() detaching _channel_pool before release().
+        self._pool_origin: weakref.ReferenceType[ThreadSafeChannelPool] | None = None
         self._is_releasing = False
         self._coordinator = ChannelCoordinator()
         self.connection.channel_thread_bindings[self._owner_ident].add(self.channel_id)
 
     def _bind_to_pool(self, channel_pool: "ThreadSafeChannelPool"):
         self._channel_pool = weakref.ref(channel_pool)
+        self._pool_origin = self._channel_pool
 
     @property
     def channel_pool(self) -> "ThreadSafeChannelPool | None":
@@ -155,6 +297,8 @@ class ThreadSafeChannel(kombu.transport.pyamqp.Channel):
 
     def collect(self):
         conn = self.connection
+        if conn is None:
+            return
 
         # Let active operations drain before nulling self.connection. On
         # timeout we proceed anyway: a stuck publisher then sees OSError from
@@ -179,8 +323,7 @@ class ThreadSafeChannel(kombu.transport.pyamqp.Channel):
         # Detach from pool before calling super().collect() to prevent re-entrant calls
         # super().collect() may trigger events that call close() again
         pool = self.channel_pool
-        if pool is not None:
-            self._channel_pool = None
+        self._channel_pool = None
 
         super().collect()
 
@@ -561,6 +704,7 @@ class ThreadSafeConnection(kombu.transport.pyamqp.Connection):
         self._create_channel_lock = threading.RLock()
         self._drain_guard = DrainGuard()
         self._teardown_event = threading.Event()
+        self._pool_ref: weakref.ReferenceType[ThreadSafeChannelPool] | None = None
         self.channel_thread_bindings: collections.defaultdict[int, set[int]] = (
             collections.defaultdict(set)
         )  # thread_ident -> {channel_id, ...}
@@ -683,7 +827,7 @@ class ThreadSafeConnection(kombu.transport.pyamqp.Connection):
         with self._transport_lock:
             return super().blocking_read(timeout=timeout)
 
-    def collect(self):
+    def collect(self, *, close_pool_channels: bool = False):
         if self._drainer is not None:
             # Stopped before the lock, not under it: stop() only touches its
             # own _lifecycle_lock and joins the drainer thread, never
@@ -693,6 +837,42 @@ class ThreadSafeConnection(kombu.transport.pyamqp.Connection):
             self._drainer.stop()
 
         with self._transport_lock:
+            # Pool channels are asked to close on request only: this method
+            # also runs on its own, from the frame writer after a failed
+            # write and once the connection itself has been closed. A channel
+            # frame sent from there is useless at best, and a failing one
+            # calls this method again. Only while the transport is alive: a
+            # closed socket has nothing to write to, and the broker drops the
+            # channels of a closed connection with it.
+            #
+            # No thread can read the broker's CloseOk here: the drainer is
+            # stopped, and a legacy reader holds this lock while it reads. The
+            # frame is raw on purpose, so the channel state stays as it is:
+            # Channel.close() would wait for that reply. The channels are
+            # snapshotted: a failed write tears the connection down inside the
+            # frame writer, which empties self.channels.
+            if close_pool_channels and self.connected and self.channels is not None:
+                for channel_id, channel in list(self.channels.items()):
+                    if (
+                        channel is self
+                        or (channel.channel_pool is None and getattr(channel, "_pool_origin", None) is None)
+                    ):
+                        continue
+                    try:
+                        channel.send_method(spec.Channel.Close, "BsBB", (0, "", 0, 0))
+                    except (AMQPError, OSError) as exc:
+                        # One failed frame costs one channel its frame, not the
+                        # teardown its socket close: that closes every channel
+                        # of the connection anyway.
+                        logger.debug(
+                            "channel %s: close frame not sent during teardown: %r",
+                            channel_id,
+                            exc,
+                        )
+            pool_ref = getattr(self, "_pool_ref", None)
+            pool = pool_ref() if pool_ref is not None else None
+            if pool is not None:
+                pool._invalidate_connection(self)
             super().collect()
 
     def _dispatch_connection_events(self) -> int:
@@ -1120,7 +1300,11 @@ class KombuConnection(kombu.Connection):
                     conn_opts = self._extract_failover_opts()
                     self._ensure_connection(**conn_opts)
 
+                    if self._connection is None:
+                        raise RecoverableConnectionError("connection closed during pool setup")
                     pool = self.ChannelPool(limit=self._default_channel_pool_size)
+                    pool._bind_connection(self._connection)
+                    self._connection._pool_ref = weakref.ref(pool)
                     self._default_channel_pool = pool
 
         if pool is None:
@@ -1250,13 +1434,12 @@ class KombuConnection(kombu.Connection):
                     return
                 self._connection.mark_for_teardown()
 
-                # Close pool channels while the transport is still alive, else
-                # they leak: rabbit keeps them open (no close frame sent) and we
-                # lose the references. close_pool=False keeps the pool usable on
-                # the next transport.
-                pool = self._default_channel_pool
-                if pool is not None and not pool.closed:
-                    pool.force_close_all(close_pool=False)
+                # The low-level teardown goes first, while the connection and
+                # its socket still exist: kombu's collect() drops the connection
+                # object and closes the socket, and no channel can be reached
+                # after that. ThreadSafeConnection.collect() also retires the
+                # pool's slots of this connection, waking any blocked acquirers.
+                self._connection.collect(close_pool_channels=True)
                 super().collect(*args, **kwargs)
         finally:
             self._teardown_lock.release()
@@ -1288,8 +1471,18 @@ class KombuConnection(kombu.Connection):
             old_drainer = getattr(old, "_drainer", None)
             if old_drainer is not None:
                 old_drainer.stop(intentional=False)
+            if old is not None:
+                pool = self._default_channel_pool
+                if pool is not None:
+                    pool._invalidate_connection(old)
+                if getattr(old, "channels", None) is not None:
+                    old.collect()
 
             connection = super()._connection_factory()
+            pool = self._default_channel_pool
+            if pool is not None:
+                pool._bind_connection(connection)
+                connection._pool_ref = weakref.ref(pool)
             return connection
 
     def revive(self, new_channel: ThreadSafeChannel):

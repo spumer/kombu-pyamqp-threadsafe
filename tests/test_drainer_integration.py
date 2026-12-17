@@ -6,14 +6,10 @@ frame delivery, drain_events timeout semantics, and Rule 2 error propagation
 now that the drain loop reads and buffers frames.
 """
 
-import base64
 import contextlib
-import json
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
 import amqp.exceptions
@@ -21,28 +17,18 @@ import pytest
 
 import kombu_pyamqp_threadsafe
 from testing import PropagatingThread
+from tests.test_rabbitmq_management import management
 from toxiproxy_client import toxic_timeout
 
-_MGMT_URL = "http://127.0.0.1:15672"
-_MGMT_AUTH = "Basic " + base64.b64encode(b"guest:guest").decode()
 
-
-def _mgmt(method: str, path: str):
-    req = urllib.request.Request(_MGMT_URL + path, method=method)
-    req.add_header("Authorization", _MGMT_AUTH)
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        body = resp.read()
-    return json.loads(body) if body else None
-
-
-def _find_broker_connection(tag: str, deadline_s: float = 8.0) -> "str | None":
+def _find_broker_connection(request, tag: str, deadline_s: float = 8.0) -> "str | None":
     """Return the broker-side name of the connection tagged via
     client_properties.connection_name. RabbitMQ management stats register a new
     connection a couple of seconds late, so this polls until it appears.
     """
     deadline = time.monotonic() + deadline_s
     while time.monotonic() < deadline:
-        for conn in _mgmt("GET", "/api/connections"):
+        for conn in request("GET", "/connections"):
             if (conn.get("client_properties") or {}).get("connection_name") == tag:
                 return conn["name"]
         time.sleep(0.3)
@@ -243,9 +229,9 @@ class TestRule2ErrorPropagation:
     """
 
     def test_blocked_waiter_gets_recoverable_error_on_break(
-        self, rabbitmq_proxy, network_failure, rabbitmq_username, rabbitmq_password
+        self, rabbitmq_proxy, network_failure, bench_dsn
     ):
-        dsn = f"amqp://{rabbitmq_username}:{rabbitmq_password}@127.0.0.1:25672/"
+        dsn = bench_dsn
         connection = kombu_pyamqp_threadsafe.KombuConnection(
             dsn, transport_options={"dedicated_drainer": True}, heartbeat=0
         )
@@ -538,12 +524,9 @@ class TestHeartbeatMissViaToxiproxy:
 
 
 @pytest.fixture
-def requires_rabbitmq_mgmt():
-    """Skip if the RabbitMQ management API is not reachable on 127.0.0.1:15672."""
-    try:
-        _mgmt("GET", "/api/overview")
-    except (urllib.error.URLError, OSError):
-        pytest.skip("RabbitMQ management API not reachable on 127.0.0.1:15672")
+def rabbitmq_management(rabbitmq_hostname, rabbitmq_username, rabbitmq_password):
+    """Клиент Management API для брокера издателя."""
+    return management(rabbitmq_hostname, rabbitmq_username, rabbitmq_password)
 
 
 class TestGracefulBrokerCloseDetection:
@@ -555,7 +538,7 @@ class TestGracefulBrokerCloseDetection:
     alive (the phase4-reconnect regression).
     """
 
-    def test_connected_detects_management_kill(self, rabbitmq_dsn, requires_rabbitmq_mgmt):
+    def test_connected_detects_management_kill(self, rabbitmq_dsn, rabbitmq_management):
         tag = "drainer-close-" + uuid.uuid4().hex[:8]
         connection = kombu_pyamqp_threadsafe.KombuConnection(
             rabbitmq_dsn,
@@ -569,11 +552,11 @@ class TestGracefulBrokerCloseDetection:
             _ = connection.default_channel
             assert connection.connected is True
 
-            name = _find_broker_connection(tag)
+            name = _find_broker_connection(rabbitmq_management, tag)
             assert name is not None, "connection did not register in the broker"
 
             # Polite AMQP Connection.Close (reply-code 320), like the repro.
-            _mgmt("DELETE", "/api/connections/" + urllib.parse.quote(name, safe=""))
+            rabbitmq_management("DELETE", "/connections/" + urllib.parse.quote(name, safe=""))
 
             deadline = time.monotonic() + 5.0
             detected = None

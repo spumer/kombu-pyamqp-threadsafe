@@ -43,6 +43,14 @@ def rabbitmq_dsn(rabbitmq_username, rabbitmq_password, rabbitmq_hostname, rabbit
     return f"amqp://{rabbitmq_username}:{rabbitmq_password}@{rabbitmq_hostname}:{rabbitmq_port}/"
 
 
+@pytest.fixture
+def bench_dsn(rabbitmq_username, rabbitmq_password, rabbitmq_hostname, rabbitmq_proxy):
+    """Адрес брокера через прокси, на котором тест имитирует сбои."""
+    # Docker может публиковать порт прокси под другим номером на хосте.
+    port = int(os.getenv("PYTEST_RABBITMQ_BENCH_PORT", rabbitmq_proxy.listen.rpartition(":")[2]))
+    return f"amqp://{rabbitmq_username}:{rabbitmq_password}@{rabbitmq_hostname}:{port}/"
+
+
 @pytest.fixture(scope="session")
 def get_kombu_resource_acquired_objects():
     def _inner(resource: kombu.resource.Resource) -> list:

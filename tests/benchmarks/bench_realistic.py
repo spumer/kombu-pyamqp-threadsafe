@@ -89,11 +89,11 @@ def bench_connection(rabbitmq_dsn):
 
 
 @pytest.fixture
-def toxiproxy_bench_connection(rabbitmq_proxy):
+def toxiproxy_bench_connection(rabbitmq_proxy, bench_dsn):
     """Connection through Toxiproxy for failure tests."""
     rabbitmq_proxy.remove_all_toxics()
     conn = kombu_pyamqp_threadsafe.KombuConnection(
-        "amqp://guest:guest@127.0.0.1:25672//",
+        bench_dsn,
         default_channel_pool_size=100,
     )
     yield conn

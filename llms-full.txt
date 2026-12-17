@@ -8,7 +8,7 @@
 > Connection/Channel/ChannelPool classes over `amqp`/`kombu`, plus an
 > optional dedicated background thread that owns the socket read.
 
-Tech Stack: Python >=3.10 (tested 3.10-3.14), kombu >=5.6.1,<6 (pyamqp
+Tech Stack: Python >=3.10 (CI matrix: 3.11-3.15), kombu >=5.6.1,<6 (pyamqp
 transport, built on the `amqp` library), uv (build backend `uv_build`,
 package manager), pytest + pytest-xdist for tests, ruff for lint/format,
 mypy 1.x for typing, pre-commit + commitizen for commit/release hygiene,
@@ -37,8 +37,12 @@ tests/
   test_*.py                  # Unit/integration tests (require RabbitMQ; see conftest)
   test_connection_drainer.py # ConnectionDrainer unit tests against a fake socket
   test_drainer_integration.py, test_drainer_reconnect.py  # Drainer + real broker
+  test_pool_refill_unit.py   # Pool slot/generation + collect() frame unit tests (no broker)
+  test_pool_refill.py        # Pool refill + close-frame integration tests (child processes)
   benchmarks/                # pytest-benchmark-style perf/fault-injection suite
     fixtures/                # toxiproxy + metrics pytest fixtures
+.github/workflows/test.yml   # CI: lint + Python 3.11-3.15 matrix with RabbitMQ Management
+                              #   and Toxiproxy service containers
 project/
   frameworks/, research/     # Internal competency notes / research docs, not part
                               # of the library's public API or runtime behavior
@@ -133,6 +137,56 @@ owns the channel), and only an application thread ever drives teardown or
 reconnect. This keeps **Rule 2** (see Key Patterns) intact and avoids the
 drainer's own thread trying to join itself during teardown.
 
+### Data Flow — intentional teardown and pool refill after reconnect
+
+`KombuConnection.collect()` — the intentional teardown behind reconnects
+(e.g. from `ensure()` after a recoverable error) — preserves the channel
+pool object and its `limit` slots (`default_channel_pool_size`). The pool
+tracks slot ownership by connection generation so late releases from a
+retired connection cannot shrink or grow the replacement pool.
+
+1. `KombuConnection.collect()` marks the low-level connection for teardown
+   and calls `self._connection.collect(close_pool_channels=True)` before
+   kombu's `collect()` drops the connection. It does not call
+   `pool.force_close_all(close_pool=False)` (whose `collect_resource()`
+   hook is empty in kombu 5.6.2).
+2. While the transport is still alive, `ThreadSafeConnection.collect()`
+   sends one raw `Channel.Close` frame (reply code 0) per pooled channel of
+   this connection — including channels already returned via `close()`,
+   which keep a `_pool_origin` weakref after `_channel_pool` is cleared.
+   Standalone channels and channel 0 are skipped. Frame-write errors
+   (`AMQPError`/`OSError`) are debug-logged and ignored; channel state is
+   untouched and `Channel.CloseOk` is never awaited — no thread could read
+   it there (the drainer is stopped, legacy readers hold `_transport_lock`).
+   With a dead transport no frames are sent; the broker drops the
+   connection's channels together with the socket.
+3. `ThreadSafeConnection.collect()` calls `pool._invalidate_connection(self)`
+   (via the `_pool_ref` weakref). `KombuConnection._connection_factory()`
+   also calls `pool._invalidate_connection(old)` before replacing a
+   low-level connection on paths that bypass `collect()` (e.g. TCP reset or
+   heartbeat loss). Invalidation ignores a non-current `old` connection,
+   otherwise bumps `_generation`, clears `_dirty` and the free queue, fills
+   the queue with `limit` unopened `lazy` placeholders, and wakes all
+   blocked `acquire()` waiters. The factory then binds the new connection
+   (`pool._bind_connection(...)`, `connection._pool_ref = ...`).
+4. On the next `acquire()`, `_acquire_bounded()` reserves a slot, opens or
+   replaces a channel in `prepare()`, and registers it in `_dirty` only if
+   the pool generation and low-level connection still match. A stale channel
+   is discarded and its reservation rolled back; if the caller's own channel
+   open triggered the reconnect, `acquire()` retries once on the new
+   generation instead of failing. Failed replacement opens leave the slot as
+   an unopened placeholder and raise a recoverable error without stalling.
+
+The pool must not be emptied on teardown: kombu (5.6.2) refills an empty
+pool one slot per `acquire()` that finds the queue empty, and a blocking
+`acquire()` reaches that point only after waiting its whole timeout
+(never without one) — an emptied pool turns the first publishes after a
+reconnect into timeout stalls. `close()` is the one path that discards the
+pool: `_do_close_self()` calls `pool.force_close_all()` (`close_pool=True`
+by default), marking the pool closed and collecting its queued/leased
+channels; the next `default_channel_pool` access builds a fresh pool at
+the full `default_channel_pool_size`.
+
 ## Key Patterns
 
 ### One reader at a time via a guard, dispatch by channel owner (Rule 1 & 2)
@@ -181,6 +235,83 @@ of which thread or mode is publishing, and a `KombuConnection`-level
 `_transport_lock` additionally guards lazy transport/channel/pool creation
 (`transport`, `default_channel`, `default_channel_pool` properties).
 
+### Bounded pool slots: reservations, generations, and lazy placeholders
+
+For a bounded pool (`limit > 0`), `ThreadSafeChannelPool` keeps this
+invariant on the active connection generation:
+
+```
+free slots + in-flight reservations + registered leases == limit
+```
+
+`pool._cond` is the `not_empty` condition of kombu’s LifoQueue. It serializes slot reservation, hand-out,
+and return. It is never held across network I/O or channel opening/closing,
+which can call back into `release()` or `collect()`.
+
+```python
+# src/kombu_pyamqp_threadsafe/__init__.py — ThreadSafeChannelPool (compressed)
+def _reserve_slot(self, block, timeout):
+    with self._cond:
+        # wait on _cond while queue is empty; raise LimitExceeded on timeout
+        item = self._resource.queue.pop()  # removal itself reserves the slot
+        return item, self._generation  # generation captured under the lock
+
+def _acquire_bounded(self, block, timeout):
+    for attempt in (0, 1):
+        item, generation = self._reserve_slot(block, timeout)
+        prepared = None
+        try:
+            prepared = self.prepare(item)
+            prepared.change_owner(threading.get_ident())
+            self._install_release(prepared)
+        except BaseException:
+            self._abort_reservation(prepared, generation)
+            raise
+        with self._cond:
+            if (generation == self._generation
+                    and prepared.connection is self.connection._connection
+                    and prepared.is_usable()):
+                self._dirty.add(prepared)
+                return prepared
+        on_current = prepared.connection is self.connection._connection
+        self._abort_reservation(prepared, generation)
+        if attempt or not on_current or self.closed:
+            break
+    raise RecoverableConnectionError("connection replaced while acquiring channel")
+
+def release(self, resource):
+    with self._cond:
+        try:
+            self._dirty.remove(resource)
+        except KeyError:
+            return  # duplicate or late release from a retired generation: no growth
+        if resource.is_usable() and resource.connection is self.connection._connection:
+            self._resource.queue.append(resource)
+        else:
+            self._resource.queue.append(self.new())  # dead channel -> lazy placeholder
+        self._cond.notify()
+```
+
+What this solves:
+- Removing a free slot before opening a channel stops concurrent acquirers
+  at `limit` from opening extra channels while the first one is still
+  connecting (`LimitExceeded` on non-blocking/short-timeout calls).
+- Checking `(generation, connection, is_usable())` after `prepare()` stops a
+  channel opened on a retired connection from being handed out; running
+  `_abort_reservation()` restores the slot in its `finally` block even if
+  `force_close()`/`collect()` raises.
+- `release()` accepts only channels in `_dirty`, so duplicate or late returns
+  from an old connection never push the pool past `limit`.
+- `_invalidate_connection()` refills all `limit` slots with unopened `lazy`
+  placeholders at once and wakes waiters instead of blocking on old leases.
+- `acquire()` calls `_ensure_connection()` only when `_connection is None`;
+  probing `connection.connected` would call `drain_events()` and consume
+  `Connection.Close(320)` before the caller's `ensure()` sees it.
+
+Dead free channels are replaced only in `prepare()` at hand-out. The queue
+is never searched by value (`lazy.__eq__` opens a channel) or scanned under
+the queue mutex (races `force_close_all()`).
+
 ### Lazy import of Producer/Simple* to avoid cycles
 
 `KombuConnection.Producer()`, `SimpleQueue()`, `SimpleBuffer()` import
@@ -190,19 +321,19 @@ thread-safe connection everywhere.
 
 ## Module Responsibilities
 
-- `ThreadSafeChannelPool` (`__init__.py`) → pool of `ThreadSafeChannel`, reassigns channel ownership to the acquiring thread on `acquire()`
-- `ThreadSafeChannel` (`__init__.py`) → per-thread-bound `kombu.transport.pyamqp.Channel`; every socket-touching method wrapped in `channel_operation`
+- `ThreadSafeChannelPool` (`__init__.py`) → bounded pool of `ThreadSafeChannel`; `_cond` serializes slot reservation, hand-out, and return; `_generation` + `_invalidate_connection()` retire all slots of a dead connection into `limit` `lazy` placeholders and wake waiters; `release()` ignores unleased/retired channels so capacity never exceeds `limit`; `force_close_all(close_pool=True)` permanently retires the pool on `close()`; `close_pool=False` restores capacity and closes discarded live channels outside `_cond`
+- `ThreadSafeChannel` (`__init__.py`) → per-thread-bound `kombu.transport.pyamqp.Channel`; every socket-touching method wrapped in `channel_operation`; `_pool_origin` weakref remembers pool membership after `close()` detaches `_channel_pool`
 - `DrainGuard` (`__init__.py`) → legacy-path single-reader gate: one thread drains, others wait on a condition variable and inherit its result/exception
 - `ChannelCoordinator` / `ChannelOperation` (`__init__.py`) → tracks in-flight per-channel operations so `collect()` can wait for them to drain before nulling the connection
-- `ThreadSafeConnection` (`__init__.py`) → `amqp` Connection subclass; buffers inbound frames per channel, owns `_transport_lock`, starts/stops the optional `ConnectionDrainer`, branches `drain_events()` between legacy and drainer mode
-- `KombuConnection` (`__init__.py`) → public `kombu.Connection` subclass; thread-safe `transport`/`connected`/`default_channel`/`default_channel_pool`, forked `ensure()` that avoids reconnect ping-pong, `_connection_factory()` that stops the outgoing drainer before building a replacement
+- `ThreadSafeConnection` (`__init__.py`) → `amqp` Connection subclass; buffers inbound frames per channel, owns `_transport_lock`, starts/stops the optional `ConnectionDrainer`, branches `drain_events()` between legacy and drainer mode, `collect(*, close_pool_channels=False)` optionally sends one raw `Channel.Close` per pooled channel (matched via `channel_pool` or `_pool_origin`) while the transport is alive, then retires the pool via `_pool_ref._invalidate_connection(self)`
+- `KombuConnection` (`__init__.py`) → public `kombu.Connection` subclass; thread-safe `transport`/`connected`/`default_channel`/`default_channel_pool`, forked `ensure()` that avoids reconnect ping-pong, `_connection_factory()` that stops the outgoing drainer, invalidates the pool's old slots, and binds the replacement connection to the pool, `collect()` that requests `collect(close_pool_channels=True)` before dropping the connection, `_do_close_self()` that force-closes and drops the pool
 - `SharedPyamqpTransport` / `SharedPyamqpSSLTransport` (`__init__.py`) → transports whose `Connection` class is `ThreadSafeConnection`; registered under `shared+pyamqp`/`shared+amqp`/`shared+amqps` via `add_shared_amqp_transport()`, or applied globally via `monkeypatch_pyamqp_transport()`
 - `ConnectionDrainer` (`drainer.py`) → optional dedicated background thread; single socket reader when enabled, self-pipe wakeup, frame buffering (no dispatch), own heartbeat ticker, terminal-state signalling to waiters
 - `ConnectionClosedIntentionally` (`drainer.py`) → `amqp.exceptions.IrrecoverableConnectionError` subclass raised to `drain_events()` waiters on an intentional close, so kombu's `ensure()`/`Consumer` do not retry/reconnect
 - `AutoChannelReleaseProducer` (`producer.py`) → `kombu.Producer` that releases its channel back to the pool on `revive()`/`release()`
 - `SimpleQueue` / `SimpleBuffer` (`simple.py`) → `kombu.simple` variants whose `.get()` re-checks an internal buffer on `Empty` to avoid losing a message raced in from another thread
 - `PropagatingThread` (`testing.py`) → `threading.Thread` that re-raises the target's exception when joined; used throughout the test suite for background threads
-- `ToxiproxyClient` (`toxiproxy_client.py`) → stdlib-only HTTP client for the Toxiproxy fault-injection server, used by `tests/benchmarks/`
+- `ToxiproxyClient` (`toxiproxy_client.py`) → stdlib-only HTTP client for the Toxiproxy fault-injection server, used by `tests/test_pool_refill.py` and `tests/benchmarks/`
 - `bench_metrics.py` → `LatencyMetrics`/`MetricsCollector`/`BenchmarkReporter` used by the benchmark suite to collect and report latency stats
 
 ## Configuration
@@ -229,6 +360,17 @@ test suite (defaults `guest`/`guest`/`127.0.0.1`/`5672`).
 `KOMBU_PYAMQP_THREADSAFE_DEBUG` — when truthy (`1`/`true`/`t`/`y`/`yes`),
 wraps internal locks in `LoggingLock` to log acquire/release timing and
 flag slow ("STUCK") acquisitions; off by default.
+
+`tests/test_pool_refill.py` additionally reads
+`PYTEST_RABBITMQ_MANAGEMENT_PORT`/`PYTEST_RABBITMQ_MANAGEMENT_SCHEME` to
+select the RabbitMQ Management endpoint for broker-side channel
+observations; without the Management plugin those observations are
+skipped, while a missing or unreachable Management API fails the test
+once the endpoint is required — by either of those two variables or by
+`PYTEST_RABBITMQ_REQUIRE_MANAGEMENT=1`. Its Toxiproxy fault scenarios
+(TCP reset, blackholed timeout, heartbeat loss) route AMQP through the
+`rabbitmq_bench` proxy (`0.0.0.0:25672`) selected by `TOXIPROXY_HOST` /
+`TOXIPROXY_PORT` (defaults `127.0.0.1:8474`).
 
 To register the transport under a URL scheme, call
 `kombu_pyamqp_threadsafe.add_shared_amqp_transport()` once at startup
@@ -271,6 +413,13 @@ is a fork of kombu's implementation that snapshots `self._connection` before
 calling `fun` and only collects if the connection is still the one that saw
 the error.
 
+**Overriding `ThreadSafeConnection.collect()` without the new keyword.**
+`KombuConnection.collect()` calls
+`self._connection.collect(close_pool_channels=True)`; a subclass override
+with the old signature `collect(self)` raises `TypeError` during
+teardown. Solution: overrides must accept and forward
+`*, close_pool_channels: bool = False`.
+
 **Confusing `ConnectionClosedIntentionally` with a real failure.** With the
 dedicated drainer, an application-initiated `close()`/`collect()` raises
 `ConnectionClosedIntentionally` (an `IrrecoverableConnectionError`) to any
@@ -289,6 +438,41 @@ by using a small non-zero `_DEFAULT_READ_TIMEOUT_S` (0.1s) for
 raises `socket.timeout` instead — `read_frame` re-prepends any partial
 bytes, so no data is lost.
 
+**Probing `connection.connected` inside `pool.acquire()`.** Calling
+`connected` triggers `drain_events()`, which can read and consume the
+broker's `Connection.Close(320)` before the caller's `ensure()` sees it,
+hiding the need to reconnect. Solution: `acquire()` only calls
+`_ensure_connection()` when `connection._connection is None`; opening a
+channel through `KombuConnection.channel()` handles reconnects under the
+connection lock.
+
+**Holding `ThreadSafeChannelPool._cond` across channel I/O.** Closing or
+opening a channel while holding the pool condition can re-enter
+`release()`/`collect()` or stall teardown waiting on a slot. Solution:
+`_reserve_slot()`, `_abort_reservation()`, and `release()` hold `_cond` only
+for queue/lease bookkeeping; channel `force_close()`/`collect()` run outside
+it.
+
+**Comparing pooled items by value (`item in pool._resource.queue`).**
+`kombu.utils.functional.lazy.__eq__` evaluates the placeholder, opening a
+real AMQP channel just to test membership. Solution: count slots
+(`len(queue) + len(_dirty)` when no hand-outs are in flight) or compare by identity (`is`).
+
+**Custom Docker port mappings.** Set `PYTEST_RABBITMQ_PORT` for the main
+proxy, `PYTEST_RABBITMQ_BENCH_PORT` for the fault-injection proxy (defaults
+to the proxy listener port), `PYTEST_RABBITMQ_MANAGEMENT_PORT` for the
+broker API and `TOXIPROXY_PORT` for the control API. The `bench_dsn` fixture
+uses the published port; the listener inside the container may differ.
+`tests/test_rabbitmq_management.py` provides the same probe and required-mode
+checks for drainer and pool tests.
+
+**Toxiproxy upstream `127.0.0.1:5672` in GitHub Actions services.**
+Service containers share a Docker network; `127.0.0.1` inside the Toxiproxy
+container is Toxiproxy itself, and `get_or_create_proxy()` only writes
+config without dialing upstream. Solution: point the upstream at the
+service name (`rabbitmq:5672`) and verify the proxy with a real AMQP
+0-9-1 handshake in the setup step.
+
 ## Development
 
 ### Setup
@@ -298,7 +482,7 @@ uv sync
 ```
 Installs the package plus the `dev` dependency group (pytest, ruff, mypy,
 pre-commit, commitizen, etc.). Add `--group docs` for the mkdocs-based docs
-toolchain. Requires Python >=3.10 (CI matrix: 3.10-3.14).
+toolchain. Requires Python >=3.10 (CI matrix: 3.11-3.15).
 
 Integration/benchmark tests need a real RabbitMQ (and, for fault-injection
 benchmarks, Toxiproxy in front of it):
@@ -337,8 +521,8 @@ enables `--exitfirst --failed-first`, doctest-modules, and writes
   `kombu_pyamqp_threadsafe`, `testing`, `bench_metrics`, `toxiproxy_client`
   directly.
 - Most tests require a live RabbitMQ (`tests/conftest.py` fixtures:
-  `rabbitmq_dsn`, `connection`, `queue_name`); CI spins up
-  `rabbitmq:3.12` as a service container.
+  `rabbitmq_dsn`, `connection`, `queue_name`); CI runs
+  `rabbitmq:3.12-management` and Toxiproxy 2.9.0 as service containers.
 - The `connection` fixture supports indirect parametrization to opt into
   the dedicated-drainer transport instead of the legacy path:
   `@pytest.mark.parametrize("connection", [True], indirect=True)` — this is
@@ -348,6 +532,21 @@ enables `--exitfirst --failed-first`, doctest-modules, and writes
   a fake socket-pair transport (`FakeTransport`) — no broker needed.
   `tests/test_drainer_integration.py` / `test_drainer_reconnect.py` exercise
   it against a real broker.
+- `tests/test_pool_refill_unit.py` (36 tests) — pool slot arithmetic
+  (free + in flight + leased), waiter wakeup on pool growth, generation replacement, stale
+  hand-out cleanup, reservation aborts, and the `close_pool_channels`
+  frame step of `collect()` against fakes; no broker needed.
+- `tests/test_pool_refill.py` (40 tests) — pool capacity after broker close,
+  low-level teardown without `collect()`, live-transport `collect()`, failed
+  close-frame writes, unreachable broker (Toxiproxy), TCP reset, heartbeat
+  loss, and concurrent publishers; runs in both `dedicated_drainer` modes.
+  Each scenario runs in a child process (`sys.executable -m
+  tests.test_pool_refill <scenario>`) so a stuck lock or socket cannot wedge
+  the suite; child exit code 77 propagates `pytest.skip`. Broker-side
+  channel counts use the RabbitMQ Management API (see Configuration).
+- `tests/test_integration_reconnect.py` — reconnect behavior including
+  `collect()` closing outstanding pool channels while keeping the pool at
+  full slot capacity (`queue + _dirty == limit` after teardown).
 - Markers: `benchmark` (deselected by default, run explicitly with `-m
   benchmark`), `slow`, `stress`.
 - `tests/benchmarks/` holds latency/throughput/fragmentation/reconnect
@@ -356,9 +555,24 @@ enables `--exitfirst --failed-first`, doctest-modules, and writes
 - Coverage config (`pyproject.toml`) measures `src/` only, excluding
   `bench_metrics.py`, `toxiproxy_client.py`, `testing.py`.
 
+### CI workflow
+
+`.github/workflows/test.yml` runs two jobs on push/PR to `master`/`main`:
+- `lint` — `uv sync` + `uv run poe lint` on Python 3.13.
+- `test` — Python 3.11–3.15 (`uv sync`, `uv run poe test`). RabbitMQ
+  `3.12-management` publishes its Management API on a dynamic port.
+  Toxiproxy `2.9.0` publishes its control API on 8474 and both AMQP
+  listeners (5672 and 25672) on dynamic ports. Both target `rabbitmq:5672`.
+  Setup opens a real Kombu connection through each proxy before testing.
+  `PYTEST_RABBITMQ_REQUIRE_MANAGEMENT=1` makes the broker API mandatory.
+
+Local verification (2026-12-15, uncommitted on `b1ef50e`): 267 ordinary
+tests including nine local formatter tests, plus 40 separate benchmarks.
+The 90 pool and reconnect tests passed with kombu 5.6.2 and 5.6.1. GitHub Actions has not run for this change.
+
 The repo also tracks internal planning/competency notes under
 `project/frameworks/` and `project/research/` (an internal knowledge base
 for contributors); these are not part of the library's public API.
 
 ---
-*Generated by documentation-keeper on 2026-07-15, based on commit `e5862b7` (docs(project): add DPF competency frameworks and kombu Hub research)*
+*Generated by documentation-keeper on 2026-12-15, based on commit `b1ef50e` (docs: drainer is a per-connection background thread; close() stops it), including uncommitted working-tree changes for bounded channel-pool refill after reconnect and CI services*

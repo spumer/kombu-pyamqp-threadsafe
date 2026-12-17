@@ -1,0 +1,906 @@
+"""Unit tests for the channel pool refill contracts, on fakes and without a broker.
+
+Three contracts are pinned here:
+
+- ``KombuConnection.collect()`` asks the pooled channels of the low-level
+  connection to close with a raw ``Channel.Close`` frame while the transport
+  is alive, then detaches a connection whose ``collect(self)`` stays unchanged;
+- ``ThreadSafeChannelPool.release()`` keeps the slot of a dead leased channel;
+- ``ThreadSafeChannelPool.prepare()`` never hands out a dead channel.
+
+Slot arithmetic is read by counts. Pool items are never compared by value:
+``lazy.__eq__`` evaluates the placeholder and opens a channel.
+"""
+
+import contextlib
+import threading
+import weakref
+from collections.abc import Callable
+from unittest.mock import Mock
+
+import pytest
+from amqp import RecoverableConnectionError, spec
+from kombu.exceptions import ChannelLimitExceeded
+
+from kombu_pyamqp_threadsafe import (
+    KombuConnection,
+    ThreadSafeChannel,
+    ThreadSafeChannelPool,
+    ThreadSafeConnection,
+)
+
+POOL_LIMIT = 3
+CLOSE_FRAME = (spec.Channel.Close, "BsBB", (0, "", 0, 0))
+
+
+def _slots(pool):
+    """Считаем места, когда нет незавершённых выдач текущего поколения."""
+    return len(pool._resource.queue) + len(pool._dirty)
+
+
+def _only_placeholders(pool):
+    """True when every queued slot is an unopened placeholder."""
+    return all(callable(item) for item in pool._resource.queue)
+
+
+# ====================
+# Fakes
+# ====================
+
+
+class RecordingChannel:
+    """A channel of the connection: writes every frame to its own and the shared log."""
+
+    def __init__(self, events, *, pooled=False, write_error=None):
+        self.events = events
+        self.channel_pool = object() if pooled else None
+        self.write_error = write_error
+        self.sent = []
+
+    def send_method(self, sig, argsig, args, content=None, **kwargs):
+        if self.write_error is not None:
+            raise self.write_error
+        self.sent.append((sig, argsig, args))
+        self.events.append("frame")
+
+    def collect(self):
+        pass
+
+
+class FakeTransport:
+    """A socket transport."""
+
+    def __init__(self, events, *, connected=True):
+        self.events = events
+        self.connected = connected
+
+    def close(self):
+        self.events.append("socket.close")
+
+
+class FakeDrainer:
+    """The dedicated reader thread of a connection."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def stop(self):
+        self.events.append("drainer.stop")
+
+
+class FakeLowLevelConnection:
+    """The current low-level connection of a KombuConnection, without a socket."""
+
+    def __init__(self):
+        self.connected = True
+        self.channels = {}
+        self.collected = False
+
+    def drain_events(self, timeout=0, _nodispatch=False):
+        raise TimeoutError
+
+    def collect(self):
+        self.connected = False
+        self.collected = True
+
+
+class FakeChannel:
+    """A pooled channel as the pool sees it: usable or not, bound to a pool or not."""
+
+    def __init__(self, connection=None, *, usable=True, owner_error=None):
+        self.connection = connection
+        self.usable = usable
+        self.owner_error = owner_error
+        self.channel_pool = None
+        self._pool_origin = None
+        self.collected = False
+
+    def is_usable(self):
+        return self.usable and self.connection is not None
+
+    def _bind_to_pool(self, pool):
+        self.channel_pool = pool
+        self._pool_origin = weakref.ref(pool)
+
+    def change_owner(self, new_owner):
+        if self.connection is None:
+            raise RecoverableConnectionError("connection already closed")
+        if self.owner_error is not None:
+            raise self.owner_error
+        self.owner = new_owner
+
+    def collect(self):
+        self.usable = False
+        self.collected = True
+        self.connection = None
+        self.channel_pool = None
+
+    def close(self):
+        self.collect()
+
+    def force_close(self):
+        self.collect()
+
+    def __enter__(self):
+        """Return self so the channel can be used in a with statement."""
+        return self
+
+    def __exit__(self, *args):
+        """Release the channel back to its pool, or collect it when unbound."""
+        if self.channel_pool is not None:
+            self.channel_pool.release(self)
+        else:
+            self.collect()
+
+
+class ChannelSource:
+    """Stand-in for ``KombuConnection.channel``: what the pool opens channels through.
+
+    ``outcomes`` are what the first calls give, one per call: a channel is
+    returned, an exception is raised. Once none is left, a call opens a usable
+    channel, or raises ``error`` when one is set.
+    """
+
+    def __init__(self, connection=None):
+        self.connection = connection
+        self.error = None
+        self.opened = []
+        self.outcomes = []
+        self.before_open: Callable[[], None] | None = None
+
+    def __call__(self):
+        if self.before_open is not None:
+            self.before_open()
+        if self.outcomes:
+            outcome = self.outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        if self.error is not None:
+            raise self.error
+        channel = FakeChannel(self.connection._connection if self.connection else None)
+        self.opened.append(channel)
+        return channel
+
+
+# ====================
+# Fixtures
+# ====================
+
+
+@pytest.fixture
+def events():
+    """One timeline shared by the fakes: shows what happened in which order."""
+    return []
+
+
+def _bare_connection(events, *, transport, channels, drainer=None, connection_cls=ThreadSafeConnection):
+    """Создаём соединение без открытия сокета, сохраняя регистрацию каналов py-amqp."""
+    connection = connection_cls()
+    connection._drainer = drainer
+    connection._transport = transport
+    connection.channels = {0: connection, **channels}
+    connection.send_method = Mock(side_effect=lambda *args, **kwargs: events.append("frame"))
+    return connection
+
+
+@pytest.fixture
+def live_transport(events):
+    """A transport whose socket is open: a frame can still be written through it."""
+    return FakeTransport(events, connected=True)
+
+
+@pytest.fixture(params=["no_transport", "closed_socket"])
+def dead_transport(request, events):
+    """The two ways a transport is dead: gone, or there with its socket closed."""
+    if request.param == "no_transport":
+        return None
+    return FakeTransport(events, connected=False)
+
+
+@pytest.fixture
+def channel_source():
+    """The channel source shared by the test and the pool's placeholders."""
+    return ChannelSource()
+
+
+def _register_pool(connection, pool):
+    """Wire a pool into KombuConnection the way default_channel_pool does."""
+    connection._default_channel_pool = pool
+    pool._bind_connection(connection._connection)
+    connection._connection._pool_ref = weakref.ref(pool)
+    return pool
+
+
+@pytest.fixture
+def pool(channel_source, monkeypatch):
+    """A pool of POOL_LIMIT slots that opens channels from the source, never from a broker.
+
+    ``channel`` is replaced before the pool exists, so every placeholder the pool
+    ever holds leads to the source.
+    """
+    connection = KombuConnection("amqp://")
+    connection._connection = FakeLowLevelConnection()
+    channel_source.connection = connection
+    monkeypatch.setattr(connection, "channel", channel_source)
+    return _register_pool(connection, ThreadSafeChannelPool(connection, limit=POOL_LIMIT))
+
+
+def _leave_dead_channel_on_top_of_queue(pool):
+    """Puts a dead channel on top of the queue, where a connection teardown leaves it.
+
+    The channel goes back while it is still usable and dies afterwards: it then sits
+    in the queue and is not leased.
+    """
+    channel = pool.acquire(block=False)
+    pool.release(channel)
+    channel.usable = False
+    assert pool._resource.queue[-1] is channel
+
+
+def _shape(pool):
+    """Pool state as counts only."""
+    queue = pool._resource.queue
+    return len(queue), len(pool._dirty), sum(callable(item) for item in queue)
+
+
+# ====================
+# ThreadSafeChannelPool.release(): slot arithmetic
+# ====================
+
+
+def test__release__dead_leased_channel__its_slot_goes_to_a_placeholder(pool):
+    """A dead channel leaving the leased set hands its slot to a new placeholder."""
+    channel = pool.acquire(block=False)
+    channel.usable = False
+
+    pool.release(channel)
+
+    assert not pool._dirty
+    assert _slots(pool) == POOL_LIMIT
+    assert _only_placeholders(pool)
+
+
+def test__release__dead_channel_that_is_not_leased__pool_is_left_unchanged(pool):
+    """A repeated release of a dead channel neither adds nor removes a slot."""
+    channel = pool.acquire(block=False)
+    channel.usable = False
+    pool.release(channel)
+    before = _shape(pool)
+
+    pool.release(channel)
+
+    assert _shape(pool) == before
+
+
+def test__release__usable_channel__goes_back_to_the_queue(pool):
+    """A usable channel is returned to the queue, as before."""
+    channel = pool.acquire(block=False)
+
+    pool.release(channel)
+
+    assert not pool._dirty
+    # Identity, not `in`: comparing against a placeholder would evaluate it.
+    assert any(item is channel for item in pool._resource.queue)
+    assert _slots(pool) == POOL_LIMIT
+
+
+# ====================
+# ThreadSafeChannelPool.prepare(): only usable channels leave the pool
+# ====================
+
+
+def test__prepare__dead_channel__replaced_by_a_new_channel_bound_to_the_pool(pool, channel_source):
+    """A dead channel taken from the queue is swapped for a fresh one before it is handed out."""
+    dead = FakeChannel(usable=False)
+
+    handed_out = pool.prepare(dead)
+
+    assert handed_out is not dead, "a dead channel was handed out"
+    assert handed_out is channel_source.opened[0]
+    assert handed_out.is_usable()
+    assert handed_out.channel_pool is pool
+
+
+def test__prepare__opening_the_replacement_fails__error_propagates_without_mutating_pool(
+    pool, channel_source
+):
+    """prepare() propagates the open error; slot restoration belongs to acquire()."""
+    _leave_dead_channel_on_top_of_queue(pool)
+    error = RecoverableConnectionError("broker unreachable")
+    channel_source.error = error
+    taken = pool._resource.get_nowait()
+
+    with pytest.raises(RecoverableConnectionError) as exc_info:
+        pool.prepare(taken)
+
+    assert exc_info.value is error
+    assert taken not in pool._dirty
+
+
+def test__acquire__opening_the_replacement_fails__pool_keeps_its_limit_in_slots(
+    pool, channel_source
+):
+    """A failed acquire hands out nothing and leaves exactly `limit` slots behind."""
+    _leave_dead_channel_on_top_of_queue(pool)
+    channel_source.error = RecoverableConnectionError("broker unreachable")
+
+    with pytest.raises(RecoverableConnectionError):
+        pool.acquire(block=False)
+
+    assert not pool._dirty
+    assert _only_placeholders(pool)
+    assert _slots(pool) == POOL_LIMIT
+
+
+def test__acquire__replacement_of_a_placeholder_fails__no_slot_is_added(pool, channel_source):
+    """A placeholder that evaluated into a dead channel is put back once: no slot is added.
+
+    A fresh queue holds placeholders only. The one taken evaluates into a dead
+    channel, and opening its replacement fails.
+    """
+    assert _only_placeholders(pool)
+    error = RecoverableConnectionError("broker unreachable")
+    channel_source.outcomes = [FakeChannel(usable=False), error]
+
+    with pytest.raises(RecoverableConnectionError) as exc_info:
+        pool.acquire(block=False)
+
+    assert exc_info.value is error
+    # Both outcomes were used: the placeholder evaluated into the dead channel,
+    # then opening its replacement failed.
+    assert not channel_source.outcomes
+    assert not pool._dirty
+    assert _only_placeholders(pool)
+    assert _slots(pool) == POOL_LIMIT
+
+
+# ====================
+# Connection replacement without prior collect(): ownership of slots
+# ====================
+
+
+def _replace_low_level_connection(connection, new_connection=None):
+    """Runs the production factory hook with a fresh low-level connection."""
+    if new_connection is None:
+        new_connection = FakeLowLevelConnection()
+    connection._establish_connection = lambda: new_connection
+    connection._connection_factory()
+    return new_connection
+
+
+def _assert_full_usable_capacity(pool, expected_connection, limit):
+    """Every slot can be leased at once on the expected connection; one more is refused."""
+    with contextlib.ExitStack() as leases:
+        channels = [
+            leases.enter_context(pool.acquire(block=True, timeout=1)) for _ in range(limit)
+        ]
+        assert all(ch.is_usable() for ch in channels)
+        assert all(ch.connection is expected_connection for ch in channels)
+        assert len({id(ch) for ch in channels}) == limit
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=False)
+    assert not pool._dirty
+
+
+def test__connection_replaced_without_collect__held_old_channel_does_not_block_new_generation(
+    monkeypatch
+):
+    """At limit 1 an old channel still held by a publisher must not occupy the new pool."""
+    connection = KombuConnection("amqp://")
+    old = FakeLowLevelConnection()
+    connection._connection = old
+    source = ChannelSource(connection)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    held = pool.acquire(block=False)
+    assert held.connection is old
+
+    new = _replace_low_level_connection(connection)
+
+    _assert_full_usable_capacity(pool, new, 1)
+
+
+def test__connection_replaced_without_collect__free_usable_old_channel_is_not_handed_out(
+    monkeypatch
+):
+    """An old channel that still looks open locally must never be handed out on a new connection."""
+    connection = KombuConnection("amqp://")
+    old = FakeLowLevelConnection()
+    connection._connection = old
+    source = ChannelSource(connection)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    free_old = pool.acquire(block=False)
+    pool.release(free_old)
+    assert free_old.is_usable()
+
+    new = _replace_low_level_connection(connection)
+
+    _assert_full_usable_capacity(pool, new, 1)
+    assert not any(item is free_old for item in pool._resource.queue)
+
+
+def test__blocking_acquire__kombu_setup_adds_slot__waiter_wakes(pool, monkeypatch):
+    """При увеличении лимита kombu пополняет очередь в обход release()."""
+    parked = threading.Event()
+    wait = pool._cond.wait
+
+    def mark_wait(timeout=None):
+        parked.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(pool._cond, "wait", mark_wait)
+    acquired = threading.Event()
+
+    def waiter():
+        with pool.acquire(block=True, timeout=5):
+            acquired.set()
+
+    with contextlib.ExitStack() as held:
+        for _ in range(POOL_LIMIT):
+            held.enter_context(pool.acquire())
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        try:
+            assert parked.wait(timeout=1)
+            pool.resize(POOL_LIMIT + 1)
+            assert acquired.wait(timeout=1)
+        finally:
+            held.close()
+            thread.join(timeout=2)
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT + 1)
+
+
+def test__blocking_acquire_wakes_up_on_connection_replacement__does_not_wait_for_old_lease(
+    monkeypatch
+):
+    """A waiter blocked behind the old generation's leases is woken when the connection is replaced."""
+    connection = KombuConnection("amqp://")
+    connection._connection = FakeLowLevelConnection()
+    source = ChannelSource(connection)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    held = pool.acquire(block=False)
+    parked = threading.Event()
+    original_wait = pool._cond.wait
+
+    def spy_wait(timeout=None):
+        parked.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(pool._cond, "wait", spy_wait)
+    acquired = []
+    errors = []
+
+    def waiter():
+        try:
+            channel = pool.acquire(block=True, timeout=2)
+            acquired.append(channel)
+            channel.release()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    try:
+        assert parked.wait(timeout=1)
+        new = _replace_low_level_connection(connection)
+    finally:
+        thread.join(timeout=1)
+
+    assert not thread.is_alive()
+    assert not errors
+    assert len(acquired) == 1
+    assert acquired[0].connection is new
+    assert held.connection is not new
+    _assert_full_usable_capacity(pool, new, 1)
+
+
+# ====================
+# Controlled acquire() races: reservation and generation checks
+# ====================
+
+
+def test__acquire__paused_during_open_and_connection_replaced__stale_handout_rejected(
+    pool, channel_source
+):
+    """A slot taken before a reconnect must not hand out a channel opened on the old connection."""
+    entered_open = threading.Event()
+    resume_open = threading.Event()
+
+    def pause_once():
+        channel_source.before_open = None
+        entered_open.set()
+        assert resume_open.wait(timeout=2)
+
+    channel_source.before_open = pause_once
+    outcome = []
+
+    def acquire():
+        try:
+            outcome.append(pool.acquire(block=True, timeout=1))
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=acquire)
+    thread.start()
+    try:
+        assert entered_open.wait(timeout=1)
+        new = _replace_low_level_connection(pool.connection)
+        assert _slots(pool) == POOL_LIMIT
+    finally:
+        resume_open.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert len(outcome) == 1
+    result = outcome[0]
+    if isinstance(result, RecoverableConnectionError):
+        pass
+    else:
+        assert result.is_usable()
+        assert result.connection is new
+        result.release()
+    assert pool.connection._connection is new
+    _assert_full_usable_capacity(pool, new, POOL_LIMIT)
+
+
+def test__acquire__paused_before_owner_change_and_connection_replaced__stale_handout_rejected(
+    pool, channel_source
+):
+    """A connection swap between opening a channel and change_owner() must not leak the slot."""
+    entered_owner = threading.Event()
+    resume_owner = threading.Event()
+
+    def open_then_pause():
+        channel = FakeChannel(pool.connection._connection)
+        original_change_owner = channel.change_owner
+
+        def paused_change_owner(new_owner):
+            entered_owner.set()
+            assert resume_owner.wait(timeout=2)
+            original_change_owner(new_owner)
+
+        channel.change_owner = paused_change_owner
+        return channel
+
+    channel_source.outcomes = [open_then_pause()]
+    outcome = []
+
+    def acquire():
+        try:
+            outcome.append(pool.acquire(block=True, timeout=1))
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=acquire)
+    thread.start()
+    try:
+        assert entered_owner.wait(timeout=1)
+        new = _replace_low_level_connection(pool.connection)
+    finally:
+        resume_owner.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], RecoverableConnectionError), (
+        f"stale acquire handed out {outcome[0]!r} after connection replacement"
+    )
+    assert pool.connection._connection is new
+    _assert_full_usable_capacity(pool, new, POOL_LIMIT)
+
+
+def test__acquire__second_request_while_first_is_preparing_at_limit_1__rejected_without_extra_slot(
+    monkeypatch
+):
+    """A reservation in flight occupies the slot: a second acquire at limit 1 must not add one."""
+    connection = KombuConnection("amqp://")
+    connection._connection = FakeLowLevelConnection()
+    source = ChannelSource(connection)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+
+    entered_open = threading.Event()
+    resume_open = threading.Event()
+
+    def pause_once():
+        source.before_open = None
+        entered_open.set()
+        assert resume_open.wait(timeout=2)
+
+    source.before_open = pause_once
+    first = []
+
+    def first_acquire():
+        first.append(pool.acquire(block=True, timeout=2))
+
+    thread = threading.Thread(target=first_acquire)
+    thread.start()
+    try:
+        assert entered_open.wait(timeout=1)
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=False)
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=True, timeout=0.05)
+        assert len(source.opened) == 0, "an extra channel was opened beyond the reservation"
+    finally:
+        resume_open.set()
+        thread.join(timeout=2)
+
+    assert len(first) == 1
+    first[0].release()
+    _assert_full_usable_capacity(pool, connection._connection, 1)
+
+
+def test__acquire__change_owner_fails__slot_restored_and_full_capacity_available(pool, channel_source):
+    """An error after the channel was opened must not strand its slot in the leased set."""
+    error = RecoverableConnectionError("connection already closed")
+    broken = FakeChannel(pool.connection._connection, owner_error=error)
+    channel_source.outcomes = [broken]
+
+    with pytest.raises(RecoverableConnectionError) as exc_info:
+        pool.acquire(block=False)
+
+    assert exc_info.value is error
+    assert broken not in pool._dirty
+    assert _slots(pool) == POOL_LIMIT
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)
+
+
+def test__acquire__repeated_open_failures__full_capacity_and_no_extra_slot_after_recovery(
+    pool, channel_source
+):
+    """Several failed opens in a row leave the same number of slots, no more and no fewer."""
+    channel_source.error = RecoverableConnectionError("broker unreachable")
+    for _ in range(POOL_LIMIT + 1):
+        with pytest.raises(RecoverableConnectionError):
+            pool.acquire(block=False)
+        assert not pool._dirty
+        assert _slots(pool) == POOL_LIMIT
+
+    channel_source.error = None
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)
+
+
+def test__late_and_repeated_release_from_retired_generation__new_generation_capacity_unchanged(
+    monkeypatch
+):
+    """Late or duplicate returns of old channels must neither free new slots nor grow the pool."""
+    connection = KombuConnection("amqp://")
+    connection._connection = FakeLowLevelConnection()
+    source = ChannelSource(connection)
+    monkeypatch.setattr(connection, "channel", source)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=2))
+
+    old_channels = [pool.acquire(block=False) for _ in range(2)]
+    new = _replace_low_level_connection(connection)
+
+    with contextlib.ExitStack() as leases:
+        current = [
+            leases.enter_context(pool.acquire(block=True, timeout=1)) for _ in range(2)
+        ]
+        for stale in old_channels:
+            pool.release(stale)
+            pool.release(stale)
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=False)
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=True, timeout=0.05)
+        assert all(ch.connection is new and ch in pool._dirty for ch in current)
+
+    _assert_full_usable_capacity(pool, new, 2)
+
+
+# ====================
+# Real ThreadSafeChannel: stale hand-out cleanup and origin lifetime
+# ====================
+
+
+def _real_connection(events):
+    """A ThreadSafeConnection able to register real channels and answer Channel.Close."""
+    return _bare_connection(events, transport=FakeTransport(events), channels={})
+
+
+class _ObservedChannel(ThreadSafeChannel):
+    sent: list
+
+
+def _real_channel(connection, pool, *, close_error=None):
+    """Используем настоящий канал, подменяя только ответы брокера."""
+    channel = _ObservedChannel(connection)
+    channel.is_open = True
+    channel.sent = []
+
+    def send_method(sig, argsig, args, **kwargs):
+        channel.sent.append((sig, argsig, args))
+        if sig == spec.Channel.Close and kwargs.get("wait") == spec.Channel.CloseOk:
+            if close_error is not None:
+                raise close_error
+            channel.collect()
+
+    channel.send_method = Mock(side_effect=send_method)
+    if pool is not None:
+        channel._bind_to_pool(pool)
+    return channel
+
+
+def test__acquire__own_reconnect_discards_intermediate_channel_without_leak(events, monkeypatch):
+    """When the first acquire itself reconnects, its stale channel must be closed on the broker."""
+    connection = KombuConnection("amqp://")
+    connection._connection = _real_connection(events)
+    opened = []
+    next_channel = None
+
+    def open_channel():
+        nonlocal next_channel
+        if next_channel is None:
+            # What KombuConnection.channel() does when the low-level socket is dead:
+            # the factory replaces the connection and retires the reserved generation.
+            _replace_low_level_connection(connection, _real_connection(events))
+            next_channel = _real_channel(connection._connection, None)
+            opened.append(next_channel)
+            return next_channel
+        channel = _real_channel(connection._connection, None)
+        opened.append(channel)
+        return channel
+
+    monkeypatch.setattr(connection, "channel", open_channel)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=POOL_LIMIT))
+
+    channel = pool.acquire(block=False)
+    try:
+        assert channel.connection is connection._connection
+        stale, live = opened
+        assert live is channel
+        assert connection._connection.channels is not None
+        assert stale not in connection._connection.channels.values()
+        assert stale.channel_id is None
+        assert stale.sent == [CLOSE_FRAME]
+        live_ids = {leased.channel_id for leased in pool._dirty}
+        assert set(connection._connection.channels) - {0} == live_ids
+        assert list(connection._connection._used_channel_ids) == sorted(live_ids)
+        assert len(pool._dirty) == 1
+    finally:
+        if channel.channel_pool is not None:
+            channel.release()
+
+
+@pytest.mark.parametrize("error", [OSError("socket write failed"), TimeoutError("CloseOk timed out")])
+def test__acquire__own_reconnect_force_close_fails__slot_restored_for_retry(
+    events, monkeypatch, error
+):
+    """A failing force_close() of the intermediate channel must not lose its pool slot."""
+    connection = KombuConnection("amqp://")
+    connection._connection = _real_connection(events)
+    opened = []
+
+    def open_channel():
+        if not opened:
+            _replace_low_level_connection(connection, _real_connection(events))
+            channel = _real_channel(connection._connection, None, close_error=error)
+        else:
+            channel = _real_channel(connection._connection, None)
+        opened.append(channel)
+        return channel
+
+    monkeypatch.setattr(connection, "channel", open_channel)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=POOL_LIMIT))
+
+    with pytest.raises(type(error), match=str(error)):
+        pool.acquire(block=False)
+
+    assert not pool._dirty
+    assert _slots(pool) == POOL_LIMIT
+    _assert_full_usable_capacity(pool, connection._connection, POOL_LIMIT)
+
+
+def test__acquire__same_generation_stale_channel_cleanup_fails__slot_restored(
+    pool, channel_source, monkeypatch
+):
+    """When a same-generation channel turns unusable and cleanup raises, its slot still returns."""
+    broken = FakeChannel(pool.connection._connection)
+    checks = iter([True, False])
+    monkeypatch.setattr(broken, "is_usable", lambda: next(checks, False))
+    monkeypatch.setattr(broken, "collect", lambda: (_ for _ in ()).throw(OSError("cleanup failed")))
+    channel_source.outcomes = [broken]
+
+    with pytest.raises(OSError, match="cleanup failed"):
+        pool.acquire(block=False)
+
+    assert not pool._dirty
+    assert _slots(pool) == POOL_LIMIT
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)
+
+
+def test__collect__cleared_channel_keeps_pool_origin(events):
+    """Both close() (return to pool) and collect() leave the pool-origin marker intact."""
+    connection = _real_connection(events)
+    pool = ThreadSafeChannelPool(KombuConnection("amqp://"), limit=1)
+    channel = _real_channel(connection, pool)
+
+    channel.close()
+    assert channel.channel_pool is None
+    assert channel._pool_origin is not None
+    assert channel._pool_origin() is pool
+
+    channel.collect()
+    assert channel._pool_origin is not None
+    assert channel._pool_origin() is pool
+
+
+def test__owner_and_cleanup_fail__reservation_is_returned(pool, channel_source, monkeypatch):
+    """Ошибка очистки после сбоя смены владельца не уменьшает ёмкость."""
+    broken = FakeChannel(pool.connection._connection, owner_error=RuntimeError("owner"))
+    channel_source.outcomes = [broken]
+
+    def fail_cleanup():
+        raise OSError("cleanup")
+
+    monkeypatch.setattr(broken, "collect", fail_cleanup)
+    monkeypatch.setattr(broken, "force_close", fail_cleanup)
+    with pytest.raises(OSError, match="cleanup") as error:
+        pool.acquire()
+    assert isinstance(error.value.__context__, RuntimeError)
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)
+
+
+def test__unbounded_release__closes_broker_channel(events, monkeypatch):
+    """Без лимита возврат закрывает канал вместо сохранения для следующей выдачи."""
+    connection = KombuConnection("amqp://")
+    connection._connection = _real_connection(events)
+    monkeypatch.setattr(connection, "channel", lambda: _real_channel(connection._connection, None))
+    pool = ThreadSafeChannelPool(connection, limit=None)
+    channel = pool.acquire()
+    channel.close()
+    assert channel.connection is None
+
+
+def test__force_close_all_without_closing_pool__retains_capacity(pool):
+    """Пул сохраняет ёмкость при повторном использовании."""
+    channel = pool.acquire()
+    pool.force_close_all(close_pool=False)
+    channel.release()
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)
+
+
+def test__reusable_pool_reset__closes_live_channels_on_broker(events, monkeypatch):
+    """При очистке пула брокер получает запрос закрытия канала."""
+    connection = KombuConnection("amqp://")
+    connection._connection = _real_connection(events)
+    monkeypatch.setattr(connection, "channel", lambda: _real_channel(connection._connection, None))
+    pool = ThreadSafeChannelPool(connection, limit=1)
+    channel = pool.acquire()
+    pool.force_close_all(close_pool=False)
+    assert isinstance(channel, _ObservedChannel)
+    assert channel.sent == [CLOSE_FRAME]
+
+
+def test__release_binding_fails__no_channel_is_leased(pool, monkeypatch):
+    """При ошибке подготовки возврата выдача ещё не принадлежит издателю."""
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "_install_release", Mock(side_effect=RuntimeError("release binding")))
+        with pytest.raises(RuntimeError, match="release binding"):
+            pool.acquire()
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)

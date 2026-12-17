@@ -195,13 +195,12 @@ class TestDrainerPublishLatency:
         self,
         rabbitmq_proxy,
         clean_toxics,
-        rabbitmq_username,
-        rabbitmq_password,
+        bench_dsn,
         cleanup_queues,
         benchmark_reporter,
     ) -> None:
         """Same methodology, two modes, same broker -- compare p99 old vs new."""
-        dsn = f"amqp://{rabbitmq_username}:{rabbitmq_password}@127.0.0.1:25672/"
+        dsn = bench_dsn
 
         run_id = int(time.time())
         legacy_queue = f"bench_drainer_latency_legacy_{run_id}"
