@@ -404,6 +404,17 @@ def test__collect__close_frame_write_fails_on_first_channel__step_goes_on_and_no
     ]
 
 
+def test_outer_collect_without_pool_opens_no_channels(events, live_transport, monkeypatch):
+    """Очистка соединения без пула не создаёт пул или канал ради закрытия."""
+    low = _bare_connection(events, transport=live_transport, channels={})
+    connection = _outer_connection(low)
+    monkeypatch.setattr(low, "channel", Mock(side_effect=AssertionError("channel")))
+    connection.collect()
+    assert connection._connection is None
+    assert connection._default_channel_pool is None
+    assert "frame" not in events
+
+
 def test__outer_collect__subclass_with_plain_collect_signature__closes_channels_and_detaches(
     events, live_transport
 ):
@@ -782,8 +793,9 @@ def test__blocking_acquire_wakes_up_on_connection_replacement__does_not_wait_for
 # ====================
 
 
+@pytest.mark.parametrize("growth", [0, 1])
 def test__acquire__paused_during_open_and_connection_replaced__stale_handout_rejected(
-    pool, channel_source
+    pool, channel_source, growth
 ):
     """A slot taken before a reconnect must not hand out a channel opened on the old connection."""
     entered_open = threading.Event()
@@ -807,8 +819,10 @@ def test__acquire__paused_during_open_and_connection_replaced__stale_handout_rej
     thread.start()
     try:
         assert entered_open.wait(timeout=1)
+        if growth:
+            pool.resize(POOL_LIMIT + growth)
         new = _replace_low_level_connection(pool.connection)
-        assert _slots(pool) == POOL_LIMIT
+        assert _slots(pool) == POOL_LIMIT + growth
     finally:
         resume_open.set()
         thread.join(timeout=2)
@@ -823,7 +837,7 @@ def test__acquire__paused_during_open_and_connection_replaced__stale_handout_rej
         assert result.connection is new
         result.release()
     assert pool.connection._connection is new
-    _assert_full_usable_capacity(pool, new, POOL_LIMIT)
+    _assert_full_usable_capacity(pool, new, POOL_LIMIT + growth)
 
 
 def test__acquire__paused_before_owner_change_and_connection_replaced__stale_handout_rejected(
@@ -1227,6 +1241,24 @@ def _pool_at_limit_one(monkeypatch):
     monkeypatch.setattr(connection, "channel", source)
     pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
     return connection, source, pool
+
+
+def test_resize_preserves_shrink_and_unbounded_modes(monkeypatch):
+    """Обычное уменьшение лимита требует возврата выданного канала."""
+    connection, _, pool = _pool_at_limit_one(monkeypatch)
+    pool.resize(GROWN_LIMIT)
+    with pool.acquire() as held:
+        with pytest.raises(RuntimeError, match="Can't shrink pool"):
+            pool.resize(1, force=False, ignore_errors=False, reset=False)
+        assert held.is_usable()
+        assert pool.limit == GROWN_LIMIT
+    pool.resize(1)
+    _assert_full_usable_capacity(pool, connection._connection, 1)
+    pool.resize(0)
+    with pool.acquire() as first, pool.acquire() as second:
+        assert first is not second
+        assert first.is_usable()
+        assert second.is_usable()
 
 
 def _start_paused_acquire(pool, source):
