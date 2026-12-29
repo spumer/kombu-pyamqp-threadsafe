@@ -22,7 +22,8 @@ from unittest.mock import patch
 
 import pytest
 from amqp import RecoverableConnectionError, spec
-from amqp.exceptions import ConnectionForced
+from amqp.exceptions import ConnectionForced, ResourceError
+from amqp.serialization import unpack_from
 from kombu import Producer
 from kombu.exceptions import ChannelLimitExceeded
 
@@ -1385,6 +1386,169 @@ def test_pool_force_close_all_on_live_connection_opens_new_pool_without_504_or_l
     )
 
 
+def _capture_error(outcome, fn):
+    try:
+        outcome.append(fn())
+    except Exception as exc:
+        outcome.append(exc)
+
+
+def _drop_channel_close_ok(old, channel_id, dropped, delayed=None):
+    real_on_frame = old.on_inbound_frame
+
+    def drop_frame(frame):
+        frame_type, channel, buf = frame
+        if (
+            frame_type == 1
+            and channel == channel_id
+            and unpack_from(">HH", buf, 0) == spec.Channel.CloseOk
+        ):
+            if delayed is not None:
+                delayed.append((frame_type, channel, bytes(buf)))
+            dropped.set()
+            return True
+        return real_on_frame(frame)
+
+    old.on_inbound_frame = drop_frame
+    return lambda: setattr(old, "on_inbound_frame", real_on_frame)
+
+
+def _require_unconfirmed_id_still_reserved(connection, old, claimed_id):
+    sibling = connection.channel()
+    _publish_on(sibling)
+    if sibling.channel_id == claimed_id or claimed_id not in old._used_channel_ids:
+        pytest.fail("Unconfirmed channel id was reused on the live connection")
+    if connection._connection is not old:
+        pytest.fail("Lost CloseOk triggered an automatic reconnect")
+
+
+def _join_close_worker(worker, outcome):
+    worker.join(timeout=5)
+    if worker.is_alive():
+        pytest.fail("Channel close did not finish after the external bound")
+    if not outcome or not isinstance(outcome[0], BaseException):
+        pytest.fail(f"Expected an error after losing CloseOk, got {outcome}")
+
+
+def _check_close_deadline(connection, pool, replace, worker):
+    if replace:
+        with pool._cond:
+            assert pool._in_flight == 1
+            assert _slot_count(pool) == 0
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=False)
+    sibling = connection.channel()
+    deadline = time.monotonic() + 2.5
+    while worker.is_alive() and time.monotonic() < deadline:
+        _publish_on(sibling)
+        worker.join(timeout=0.1)
+    if worker.is_alive():
+        pytest.fail("Публикации продлили ожидание CloseOk сверх read_timeout")
+    _publish_on(sibling)
+
+
+def _lost_close_ok_scenario(dsn, dedicated, credentials, replace=False):
+    """A lost Channel.CloseOk keeps its id reserved on the live connection and never reconnects."""
+    management = _management(*credentials)
+    assert management is not None
+    with _pooled_connection(dsn, dedicated, pool_size=1, socket_timeout=1) as (connection, tag):
+        pool = connection.default_channel_pool
+        old = connection._connection
+        assert old is not None
+        (name,) = _wait_for_broker_state(lambda: _broker_connection_names(management, tag), bool)
+        opened = partial(_broker_channel_numbers, management, name)
+        held = pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT)
+        claimed_id = held.channel_id
+        _wait_for_broker_state(opened, lambda ids: ids == {claimed_id})
+
+        dropped = threading.Event()
+        delayed = []
+        restore_inbound = _drop_channel_close_ok(old, claimed_id, dropped, delayed)
+        outcome = []
+        close = partial(pool.replace, held) if replace else pool.force_close_all
+        worker = threading.Thread(target=_capture_error, args=(outcome, close))
+        worker.start()
+        try:
+            if not dropped.wait(timeout=5):
+                pytest.fail(f"No Channel.CloseOk intercepted for {claimed_id}, got {outcome}")
+            if dedicated:
+                _check_close_deadline(connection, pool, replace, worker)
+            _join_close_worker(worker, outcome)
+            assert isinstance(outcome[0], TimeoutError), outcome
+            _wait_for_broker_state(opened, lambda ids: claimed_id not in ids)
+            if replace:
+                with ExitStack() as leases:
+                    _acquire_replacement_and_check_limit(pool, old, held, leases)
+            _require_unconfirmed_id_still_reserved(connection, old, claimed_id)
+            if dedicated:
+                restore_inbound()
+                with old._transport_lock:
+                    old.on_inbound_frame(delayed.pop())
+                fresh = old.channel(channel_id=claimed_id) if replace else connection.channel()
+                assert fresh.channel_id == claimed_id
+                assert held.channel_id is None
+                assert connection._connection is old
+                _publish_on(fresh)
+                with pool._cond:
+                    assert _slot_count(pool) == int(replace)
+        finally:
+            restore_inbound()
+            if worker.is_alive():
+                connection.close()
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    pytest.fail("Worker thread stayed blocked after connection close")
+
+
+@MODES
+def test_pool_replace_lost_close_ok_keeps_id_and_accounts_for_slot(
+    rabbitmq_dsn, dedicated, management_credentials
+):
+    """После таймаута замены место доступно, но номер канала остаётся занят до подтверждения."""
+    _run_scenario(_lost_close_ok_scenario, rabbitmq_dsn, dedicated, management_credentials, True)
+
+
+@MODES
+def test_pool_force_close_all_lost_close_ok_keeps_channel_id_without_reconnect(
+    rabbitmq_dsn, dedicated, management_credentials
+):
+    """Без CloseOk номер остаётся занят на том же соединении."""
+    _run_scenario(_lost_close_ok_scenario, rabbitmq_dsn, dedicated, management_credentials)
+
+
+def _channel_id_exhaustion_scenario(dsn, dedicated):
+    with _pooled_connection(dsn, dedicated, pool_size=1, socket_timeout=1) as (connection, _):
+        pool = connection.default_channel_pool
+        sibling = connection.channel()
+        low = connection._connection
+        assert low is not None
+        low.channel_max = 3
+        for _ in range(2):
+            victim = pool.acquire()
+            dropped = threading.Event()
+            restore = _drop_channel_close_ok(low, victim.channel_id, dropped)
+            try:
+                with pytest.raises(TimeoutError):
+                    pool.replace(victim)
+                assert dropped.is_set()
+            finally:
+                restore()
+        with pytest.raises(ResourceError, match="No free channel ids"):
+            pool.acquire(block=False)
+        with pool._cond:
+            assert _slot_count(pool) == 1
+            assert pool._in_flight == 0
+            assert not pool._dirty
+        _publish_on(sibling)
+        assert connection._connection is low
+
+
+@MODES
+def test_channel_id_exhaustion_keeps_sibling_alive(rabbitmq_dsn, dedicated):
+    """Исчерпание номеров не отнимает место пула и не прерывает соседнюю публикацию."""
+    _run_scenario(_channel_id_exhaustion_scenario, rabbitmq_dsn, dedicated)
+
+
 if __name__ == "__main__":
     scenarios = {
         scenario.__name__: scenario
@@ -1405,6 +1569,8 @@ if __name__ == "__main__":
             _resize_during_open_scenario,
             _replace_channel_scenario,
             _force_close_pool_live_scenario,
+            _lost_close_ok_scenario,
+            _channel_id_exhaustion_scenario,
         )
     }
     try:

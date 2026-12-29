@@ -21,7 +21,7 @@ from unittest.mock import Mock
 
 import pytest
 from amqp import RecoverableConnectionError, spec
-from amqp.exceptions import AMQPError
+from amqp.exceptions import AMQPError, RecoverableChannelError
 from kombu.exceptions import ChannelLimitExceeded
 from vine import promise
 
@@ -1894,6 +1894,125 @@ def test__connection_close__retires_pool_locally_without_waiting_for_channel_clo
     assert second.channel_id is None
     assert first_id not in low._used_channel_ids
     assert second_id not in low._used_channel_ids
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_pool_close_deadline_survives_unrelated_activity(events, monkeypatch, replace):
+    """Активность других каналов не продлевает ожидание подтверждения."""
+    low = _real_connection(events)
+    low.read_timeout = 1
+    low._drainer = Mock(should_own_reads=True, generation=0)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(connection, "channel", lambda: _protocol_channel(low, None))
+    monkeypatch.setattr(low, "_closing", [], raising=False)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    channel = pool.acquire()
+    number = channel.channel_id
+    elapsed = 0.0
+    waits = []
+    expected = [1, 0.75, 0.5, 0.25]
+
+    def activity(timeout, since_generation):
+        nonlocal elapsed
+        waits.append(timeout)
+        elapsed += 0.25
+        if len(waits) > len(expected):
+            pytest.fail("Ожидание не ограничено единым сроком")
+
+    monkeypatch.setattr("kombu_pyamqp_threadsafe.time.monotonic", lambda: elapsed)
+    low._drainer.wait_activity.side_effect = activity
+    close = (lambda: pool.replace(channel)) if replace else pool.force_close_all
+    with pytest.raises(TimeoutError):
+        close()
+    assert waits == expected
+    assert number in low._used_channel_ids
+    assert not channel.is_usable()
+    assert _slots(pool) == int(replace)
+    assert pool._in_flight == 0
+    with pytest.raises(RecoverableChannelError):
+        low.channel(channel_id=number)
+    low.on_inbound_method(number, spec.Channel.CloseOk, b"", None)
+    if replace:
+        monkeypatch.setattr(ThreadSafeChannel, "open", lambda self: None)
+        fresh = low.channel(number)
+    else:
+        fresh = connection.channel()
+    assert fresh.channel_id == number
+    assert low.channels[number] is fresh
+    assert not low.channel_frame_buff.get(number)
+    assert _slots(pool) == int(replace)
+
+
+def test_pool_close_buffered_confirmation_needs_no_more_activity(events, monkeypatch):
+    """Если CloseOk уже в буфере, новое событие для завершения не нужно."""
+    low = _protocol_connection(events)
+    low.read_timeout = 1
+    low._drainer = Mock(should_own_reads=True, generation=0)
+    low._drainer.wait_activity.side_effect = TimeoutError
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(connection, "channel", lambda: _protocol_channel(low, None))
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    channel = pool.acquire()
+    low.on_inbound_method(channel.channel_id, spec.Channel.CloseOk, b"", None)
+    pool.force_close_all(close_pool=False)
+    low._drainer.wait_activity.assert_not_called()
+    assert not low._used_channel_ids
+    assert _slots(pool) == 1
+
+
+def test_pool_close_local_collection_is_not_close_ok(events, monkeypatch):
+    """Локальная очистка во время ожидания не подтверждает закрытие на брокере."""
+    low = _real_connection(events)
+    low.read_timeout = 1
+    low._drainer = Mock(should_own_reads=True, generation=0)
+    monkeypatch.setattr(low, "_closing", [], raising=False)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(connection, "channel", lambda: _protocol_channel(low, None))
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    channel = pool.acquire()
+    low._drainer.wait_activity.side_effect = lambda *a, **kw: channel.collect()
+    with pytest.raises(RecoverableConnectionError):
+        pool.replace(channel)
+
+
+def test_pool_close_timeout_does_not_send_second_close_on_teardown(events, monkeypatch):
+    """При сносе соединения повторно закрывать неподтверждённый канал нельзя."""
+    low = _real_connection(events)
+    low.read_timeout = 1
+    low._drainer = Mock(should_own_reads=True, generation=0)
+    low._drainer.wait_activity.side_effect = TimeoutError
+    monkeypatch.setattr(low, "_closing", [], raising=False)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(connection, "channel", lambda: _protocol_channel(low, None))
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    channel = pool.acquire()
+    number = channel.channel_id
+    with pytest.raises(TimeoutError):
+        pool.replace(channel)
+    low._close_pool_channels()
+    assert channel.sent == [CLOSE_FRAME]
+    low.collect()
+    assert number not in low._used_channel_ids
+    assert number not in low.channel_frame_buff
+
+
+@pytest.mark.parametrize("timeout", [None, 0])
+def test_pool_close_without_positive_timeout_keeps_waiting(events, monkeypatch, timeout):
+    """Без положительного read_timeout действует обычное ожидание py-amqp."""
+    low = _protocol_connection(events)
+    low.read_timeout = timeout
+    low._drainer = Mock(should_own_reads=True)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(connection, "channel", lambda: _protocol_channel(low, None))
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    pool.replace(pool.acquire())
+    low.drain_events.assert_called_once_with(timeout=None)
+    assert not low._used_channel_ids
 
 
 def test__force_close_all__lost_close_ok_with_real_amqp_handler__keeps_number_on_live_connection(
