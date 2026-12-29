@@ -130,11 +130,14 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
             if channel is not None:
                 self._discard_stale_channel(channel)
         finally:
-            with self._cond:
-                if generation == self._generation and not self.closed:
-                    self._in_flight -= 1
-                    self._resource.queue.append(self.new())
-                    self._cond.notify()
+            self._return_reservation(generation)
+
+    def _return_reservation(self, generation: int) -> None:
+        with self._cond:
+            if generation == self._generation and not self.closed:
+                self._in_flight -= 1
+                self._resource.queue.append(self.new())
+                self._cond.notify()
 
     def _discard_stale_channel(self, channel) -> None:
         """Dispose of a channel that must not be handed out or returned to the new pool."""
@@ -217,6 +220,28 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
             prepared = self.connection.channel()
         prepared._bind_to_pool(self)
         return prepared
+
+    def replace(self, resource: "ThreadSafeChannel") -> None:
+        if not self.limit:
+            super().replace(resource)
+            return
+
+        with self._cond:
+            try:
+                self._dirty.remove(resource)
+            except KeyError:
+                # Not leased in the active generation: a repeated or late replace, or
+                # a foreign channel. Closing it would kill a channel we do not own.
+                return
+            self._in_flight += 1
+            generation = self._generation
+
+        # Upstream discard()s _dirty before close_resource() calls channel.close(),
+        # whose release() would then ignore the channel and strand its slot.
+        try:
+            self._discard_stale_channel(resource)
+        finally:
+            self._return_reservation(generation)
 
     def release(self, resource: "ThreadSafeChannel"):
         if not self.limit:

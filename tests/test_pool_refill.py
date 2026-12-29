@@ -1177,6 +1177,107 @@ def test_mixed_cleanup_closes_channels_without_further_publishes(
     _run_scenario(_mixed_cleanup_scenario, rabbitmq_dsn, dedicated, management_credentials)
 
 
+@MODES
+@pytest.mark.parametrize("pool_size", [1, POOL_LIMIT], ids=["N1", "N3"])
+def test_pool_replace_reopens_channel_without_reconnect_or_leak(
+    rabbitmq_dsn, dedicated, pool_size, management_credentials
+):
+    """Replacing a pooled channel returns its slot, closes the old channel and keeps the limit."""
+    _run_scenario(_replace_channel_scenario, rabbitmq_dsn, dedicated, management_credentials, pool_size)
+
+
+def _assert_replacement_live(pool, connection, old, victim, channels):
+    """Replaces victim and verifies the old channel died while the connection and siblings live."""
+    if pool.replace(victim) is not None:
+        pytest.fail("replace() did not return None")
+    if victim.is_usable():
+        pytest.fail("replace() left the old channel usable")
+    if connection._connection is not old or not old.connected:
+        pytest.fail("replace() reconnected or lost the live low-level connection")
+    for other in channels[:-1]:
+        if not other.is_usable():
+            pytest.fail("replace() closed another leased channel")
+        _publish_on(other)
+
+
+def _acquire_replacement_and_check_limit(pool, old, victim, leases):
+    """Acquires a fresh channel after replace(), publishes on it, and checks the pool limit."""
+    try:
+        replacement = pool.acquire(block=False)
+    except Exception as exc:
+        pytest.fail(f"acquire after replace() raised {type(exc).__name__}: {exc}")
+    if replacement is victim or not replacement.is_usable():
+        pytest.fail("acquire after replace() did not return a fresh usable channel")
+    if replacement.connection is not old:
+        pytest.fail("replacement channel opened on another connection")
+    lease = leases.enter_context(replacement)
+    _publish_on(lease)
+    try:
+        extra = pool.acquire(block=False)
+    except ChannelLimitExceeded:
+        pass
+    else:
+        extra.release()
+        pytest.fail(f"Non-blocking acquire beyond limit {pool.limit} succeeded after replace()")
+    return lease
+
+
+def _replace_channel_scenario(dsn, dedicated, credentials, pool_size):
+    """Repeated replace() cycles at limit 1 and 3 reuse the connection without leaking channels."""
+    management = _management(*credentials)
+    assert management is not None
+    with _pooled_connection(dsn, dedicated, pool_size=pool_size) as (connection, tag):
+        pool = connection.default_channel_pool
+        old = connection._connection
+        (name,) = _wait_for_broker_state(lambda: _broker_connection_names(management, tag), bool)
+
+        def snapshot():
+            return _broker_channels_for(management, name)
+
+        _wait_for_broker_state(snapshot, lambda rows: len(rows) == 0)
+
+        with ExitStack() as leases:
+            channels = [
+                leases.enter_context(pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT))
+                for _ in range(pool_size)
+            ]
+            for channel in channels:
+                _publish_on(channel)
+            _wait_for_broker_state(snapshot, lambda rows: len(rows) == pool_size)
+
+            for _ in range(3):
+                victim = channels[-1]
+                _wait_for_broker_state(
+                    snapshot,
+                    lambda rows: len(rows) == pool_size
+                    and {row["number"] for row in rows}
+                    == {channel.channel_id for channel in channels},
+                )
+                _assert_replacement_live(pool, connection, old, victim, channels)
+                lease = _acquire_replacement_and_check_limit(pool, old, victim, leases)
+                local_open = set(old.channels) - {0}
+                expected_open = {channel.channel_id for channel in channels[:-1]} | {lease.channel_id}
+                if local_open != expected_open:
+                    pytest.fail(
+                        f"Local channels {sorted(local_open)} do not match leases {sorted(expected_open)}"
+                    )
+                channels[-1] = lease
+                _wait_for_broker_state(
+                    snapshot,
+                    lambda rows: len(rows) == pool_size
+                    and {row["number"] for row in rows}
+                    == {channel.channel_id for channel in channels},
+                )
+
+
+def _broker_channels_for(management, name):
+    return [
+        row
+        for row in management("GET", "/channels")
+        if _channel_connection_name(row["connection_details"]) == name
+    ]
+
+
 if __name__ == "__main__":
     scenarios = {
         scenario.__name__: scenario
@@ -1195,6 +1296,7 @@ if __name__ == "__main__":
             _heartbeat_loss_scenario,
             _mixed_cleanup_scenario,
             _resize_during_open_scenario,
+            _replace_channel_scenario,
         )
     }
     try:

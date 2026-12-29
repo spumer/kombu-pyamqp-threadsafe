@@ -1347,3 +1347,243 @@ def test__acquire__repeated_resize_up_with_two_opens__holds_final_limit_and_reco
     assert _capacity_with_reservations(pool) == REGROWN_LIMIT
     first[0].release()
     _assert_full_usable_capacity(pool, connection._connection, REGROWN_LIMIT)
+
+
+# ====================
+# ThreadSafeChannelPool.replace(): reservation and slot accounting
+# ====================
+
+
+def test__replace__at_limit_one__restores_slot_for_a_new_channel(monkeypatch):
+    """Replacing the only leased channel returns its slot instead of losing it."""
+    connection, _, pool = _pool_at_limit_one(monkeypatch)
+    channel = pool.acquire(block=False)
+
+    result = pool.replace(channel)
+
+    assert result is None
+    assert channel.collected
+    assert _capacity_with_reservations(pool) == 1
+    replacement = pool.acquire(block=False)
+    try:
+        assert replacement is not channel
+        assert replacement.connection is connection._connection
+        assert replacement.is_usable()
+    finally:
+        replacement.release()
+    assert _capacity_with_reservations(pool) == 1
+
+
+def test__replace__multiple_leases__keeps_other_channels_and_strict_limit(pool, channel_source):
+    """Replacing one of several leases closes only that channel and keeps the limit."""
+    first, victim, third = (pool.acquire(block=False) for _ in range(POOL_LIMIT))
+
+    pool.replace(victim)
+
+    assert victim.collected
+    assert not first.collected
+    assert not third.collected
+    assert _capacity_with_reservations(pool) == POOL_LIMIT
+    replacement = pool.acquire(block=False)
+    try:
+        assert replacement is not victim
+        assert len({id(first), id(replacement), id(third)}) == POOL_LIMIT
+        with pytest.raises(ChannelLimitExceeded):
+            pool.acquire(block=False)
+    finally:
+        replacement.release()
+        first.release()
+        third.release()
+    assert _capacity_with_reservations(pool) == POOL_LIMIT
+
+
+def _start_paused_replace(pool, channel):
+    """Starts replace() in a thread that pauses inside the channel's force_close()."""
+    entered_close = threading.Event()
+    resume_close = threading.Event()
+    original_force_close = channel.force_close
+
+    def paused_force_close(*args, **kwargs):
+        entered_close.set()
+        if not resume_close.wait(timeout=2):
+            pytest.fail("timed out waiting to resume the paused channel close")
+        return original_force_close(*args, **kwargs)
+
+    channel.force_close = paused_force_close
+    outcome = []
+
+    def replace():
+        try:
+            outcome.append(pool.replace(channel))
+        except Exception as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=replace)
+    thread.start()
+    try:
+        if not entered_close.wait(timeout=1):
+            pytest.fail("replace did not reach the paused channel close")
+    except BaseException:
+        resume_close.set()
+        thread.join(timeout=2)
+        raise
+    return thread, outcome, resume_close
+
+
+def test__replace__paused_close__reserves_slot_and_wakes_waiter_on_growth(monkeypatch):
+    """While replace() waits on CloseOk, the slot stays in-flight without blocking resize()."""
+    _, _, pool = _pool_at_limit_one(monkeypatch)
+    channel = pool.acquire(block=False)
+    waiter_parked = threading.Event()
+    original_wait = pool._cond.wait
+
+    def mark_wait(timeout=None):
+        waiter_parked.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(pool._cond, "wait", mark_wait)
+    waiter_channels = []
+
+    def waiter():
+        waiter_channels.append(pool.acquire(block=True, timeout=2))
+
+    thread, outcome, resume_close = _start_paused_replace(pool, channel)
+    try:
+        assert _capacity_with_reservations(pool) == 1
+        assert pool._cond.acquire(blocking=False), "replace held _cond across channel close"
+        pool._cond.release()
+
+        waiter_thread = threading.Thread(target=waiter)
+        waiter_thread.start()
+        try:
+            assert waiter_parked.wait(timeout=1)
+            assert waiter_channels == []
+            pool.resize(GROWN_LIMIT)
+            assert _capacity_with_reservations(pool) == GROWN_LIMIT
+        finally:
+            resume_close.set()
+            thread.join(timeout=2)
+            waiter_thread.join(timeout=2)
+    finally:
+        resume_close.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert not waiter_thread.is_alive()
+    assert outcome == [None]
+    assert len(waiter_channels) == 1
+    waiter_channel = waiter_channels[0]
+    try:
+        assert waiter_channel is not channel
+        assert _capacity_with_reservations(pool) == GROWN_LIMIT
+    finally:
+        waiter_channel.release()
+        pool.resize(1)
+    assert _capacity_with_reservations(pool) == 1
+
+
+@pytest.mark.parametrize("error", [OSError("socket write failed"), TimeoutError("CloseOk timed out")])
+def test__replace__close_fails__propagates_error_and_restores_slot(
+    pool, channel_source, monkeypatch, error
+):
+    """An error from closing the old channel reaches the caller without losing the slot."""
+    channel = pool.acquire(block=False)
+    monkeypatch.setattr(channel, "force_close", Mock(side_effect=error))
+
+    with pytest.raises(type(error), match=str(error)):
+        pool.replace(channel)
+
+    assert _capacity_with_reservations(pool) == POOL_LIMIT
+    _assert_full_usable_capacity(pool, pool.connection._connection, POOL_LIMIT)
+
+
+def test__replace__repeated_late_and_foreign_channel__capacity_and_channel_untouched(
+    pool, channel_source
+):
+    """Only a current lease can be replaced; repeats, free returns and foreign channels are ignored."""
+    foreign = FakeChannel(pool.connection._connection)
+    first, second = pool.acquire(block=False), pool.acquire(block=False)
+
+    assert pool.replace(first) is None
+    assert first.collected
+
+    assert pool.replace(first) is None
+    assert _capacity_with_reservations(pool) == POOL_LIMIT
+
+    assert pool.replace(foreign) is None
+    assert not foreign.collected
+    assert _capacity_with_reservations(pool) == POOL_LIMIT
+
+    second.release()
+    assert pool.replace(second) is None
+    assert not second.collected
+    assert _capacity_with_reservations(pool) == POOL_LIMIT
+
+
+def test__replace__generation_reset_during_close__does_not_overfill_new_generation(monkeypatch):
+    """A reconnect during replace() already refilled the slots; the old replace must not add one."""
+    connection, _, pool = _pool_at_limit_one(monkeypatch)
+    channel = pool.acquire(block=False)
+    thread, outcome, resume_close = _start_paused_replace(pool, channel)
+    try:
+        new = _replace_low_level_connection(connection)
+        assert _capacity_with_reservations(pool) == 1
+    finally:
+        resume_close.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert outcome == [None]
+    assert _capacity_with_reservations(pool) == 1
+    _assert_full_usable_capacity(pool, new, 1)
+
+
+def test__replace__pool_closed_during_close__does_not_restore_slot(monkeypatch):
+    """A pool closed while replace() waits on CloseOk stays closed and empty."""
+    _, _, pool = _pool_at_limit_one(monkeypatch)
+    channel = pool.acquire(block=False)
+    thread, outcome, resume_close = _start_paused_replace(pool, channel)
+    try:
+        pool.force_close_all(close_pool=True)
+    finally:
+        resume_close.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert outcome == [None]
+    assert pool.closed
+    assert _capacity_with_reservations(pool) == 0
+    with pytest.raises(RuntimeError, match="Acquire on closed pool"):
+        pool.acquire(block=False)
+
+
+def test__replace__real_channel_close_ok__reentrant_release_keeps_single_slot(events, monkeypatch):
+    """CloseOk dispatches collect() -> release() inside force_close(); the slot returns exactly once."""
+    connection = KombuConnection("amqp://")
+    connection._connection = _real_connection(events)
+    monkeypatch.setattr(connection, "channel", lambda: _real_channel(connection._connection, None))
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    channel = pool.acquire(block=False)
+
+    assert pool.replace(channel) is None
+
+    assert channel.sent == [CLOSE_FRAME]
+    assert channel.channel_id is None
+    assert _capacity_with_reservations(pool) == 1
+    _assert_full_usable_capacity(pool, connection._connection, 1)
+
+
+def test__replace__unbounded_pool__closes_channel_without_creating_slots(events, monkeypatch):
+    """An unbounded pool keeps its close-on-release path and never queues placeholders."""
+    connection = KombuConnection("amqp://")
+    connection._connection = _real_connection(events)
+    monkeypatch.setattr(connection, "channel", lambda: _real_channel(connection._connection, None))
+    pool = ThreadSafeChannelPool(connection, limit=None)
+    channel = pool.acquire()
+
+    assert pool.replace(channel) is None
+
+    assert channel.sent == [CLOSE_FRAME]
+    assert not channel.is_usable()
+    assert len(pool._resource.queue) == 0
+    assert len(pool._dirty) == 0
