@@ -1278,6 +1278,113 @@ def _broker_channels_for(management, name):
     ]
 
 
+def _broker_channel_numbers(management, name):
+    return {row["number"] for row in _broker_channels_for(management, name)}
+
+
+def _open_mixed_pool_channels(pool, pool_size):
+    """Leases one slot, opens and returns a second when pool_size > 1; the rest stay unopened."""
+    leased = pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT)
+    pool_ids = {leased.channel_id}
+    _publish_on(leased)
+    if pool_size > 1:
+        with pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT) as returned:
+            _publish_on(returned)
+            pool_ids.add(returned.channel_id)
+    return leased, pool_ids
+
+
+def _require_pool_closed_connection_alive(pool, connection, old):
+    if not pool.closed:
+        pytest.fail("force_close_all() did not close the pool")
+    try:
+        pool.acquire(block=False)
+    except RuntimeError:
+        pass
+    else:
+        pytest.fail("Closed pool handed out a channel")
+    if connection._connection is not old or not old.connected or connection._closed:
+        pytest.fail("force_close_all() reconnected or closed the live connection")
+
+
+@contextmanager
+def _new_pool_at_full_capacity(connection, old, new_pool, pool_size):
+    if new_pool.closed or connection._connection is not old:
+        pytest.fail("default_channel_pool did not build a fresh pool on the live connection")
+    with ExitStack() as leases:
+        channels = [
+            leases.enter_context(new_pool.acquire(block=True, timeout=ACQUIRE_TIMEOUT))
+            for _ in range(pool_size)
+        ]
+        if len({id(channel) for channel in channels}) != pool_size:
+            pytest.fail("New pool handed out duplicate channels")
+        if any(channel.connection is not old or not channel.is_usable() for channel in channels):
+            pytest.fail("New pool handed out a dead or foreign channel")
+        for channel in channels:
+            _publish_on(channel)
+        try:
+            extra = new_pool.acquire(block=False)
+        except ChannelLimitExceeded:
+            pass
+        else:
+            extra.release()
+            pytest.fail(f"Non-blocking acquire beyond limit {pool_size} succeeded")
+        yield channels
+
+
+def _force_close_pool_live_scenario(dsn, dedicated, credentials, pool_size):
+    """Public force_close_all() closes pool channels on the broker and keeps the connection."""
+    management = _management(*credentials)
+    assert management is not None
+    with _pooled_connection(dsn, dedicated, pool_size=pool_size) as (connection, tag):
+        pool = connection.default_channel_pool
+        old = connection._connection
+        assert old is not None
+        (name,) = _wait_for_broker_state(lambda: _broker_connection_names(management, tag), bool)
+        opened = partial(_broker_channel_numbers, management, name)
+        _wait_for_broker_state(opened, lambda ids: len(ids) == 0)
+
+        standalone = connection.channel()
+        _publish_on(standalone)
+        standalone_id = standalone.channel_id
+        _, pool_ids = _open_mixed_pool_channels(pool, pool_size)
+        _wait_for_broker_state(opened, lambda ids: ids == pool_ids | {standalone_id})
+
+        with _close_frame_spy(old) as close_frames:
+            if pool.force_close_all() is not None:
+                pytest.fail("force_close_all() did not return None")
+
+        _require_pool_closed_connection_alive(pool, connection, old)
+        if not standalone.is_usable() or set(old.channels) - {0} != {standalone_id}:
+            pytest.fail("Standalone channel was closed or pool channels stayed registered")
+        _publish_on(standalone)
+
+        new_pool = connection.default_channel_pool
+        if new_pool is pool:
+            pytest.fail("default_channel_pool reused the closed pool object")
+        with _new_pool_at_full_capacity(connection, old, new_pool, pool_size) as channels:
+            if sorted(close_frames) != sorted(pool_ids):
+                pytest.fail(
+                    f"Expected one Channel.Close per opened pool channel {sorted(pool_ids)}, "
+                    f"got {sorted(close_frames)}"
+                )
+            _wait_for_broker_state(
+                opened,
+                lambda ids: ids == {standalone_id} | {channel.channel_id for channel in channels},
+            )
+
+
+@MODES
+@pytest.mark.parametrize("pool_size", [1, POOL_LIMIT], ids=["N1", "N3"])
+def test_pool_force_close_all_on_live_connection_opens_new_pool_without_504_or_leak(
+    rabbitmq_dsn, dedicated, pool_size, management_credentials
+):
+    """After public force_close_all(), a new pool opens N channels on the same live connection."""
+    _run_scenario(
+        _force_close_pool_live_scenario, rabbitmq_dsn, dedicated, management_credentials, pool_size
+    )
+
+
 if __name__ == "__main__":
     scenarios = {
         scenario.__name__: scenario
@@ -1297,6 +1404,7 @@ if __name__ == "__main__":
             _mixed_cleanup_scenario,
             _resize_during_open_scenario,
             _replace_channel_scenario,
+            _force_close_pool_live_scenario,
         )
     }
     try:

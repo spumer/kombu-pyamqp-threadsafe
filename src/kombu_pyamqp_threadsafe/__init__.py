@@ -266,22 +266,67 @@ class ThreadSafeChannelPool(kombu.connection.ChannelPool):
                 self._resource.queue.append(self.new())
             self._cond.notify()
 
-    def force_close_all(self, close_pool: bool = True) -> None:
+    def _take_snapshot_and_reset(self, close_pool: bool) -> "list | None":
         with self._cond:
             if self._closed:
-                return
+                return None
             self._closed = close_pool
             if close_pool:
                 self._bound_connection = None
             items = [*self._dirty, *self._resource.queue]
             self._reset_slots()
+            return items
+
+    def _collect_all_local(self) -> None:
+        """Retire the pool for connection teardown without waiting for Channel.CloseOk."""
+        items = self._take_snapshot_and_reset(close_pool=True)
+        if items is None:
+            return
+        for item in items:
+            if not callable(item):
+                item.collect()
+
+    def _close_channel_protocol(self, channel) -> "BaseException | None":
+        conn = channel.connection
+        transport = getattr(conn, "_transport", None)
+        if (
+            conn is None
+            or conn is not self.connection._connection
+            or transport is None
+            or not transport.connected
+        ):
+            channel.collect()
+            return None
+        if channel.channel_id is None or not channel.is_open or channel.is_closing:
+            # OpenOk or CloseOk is still in flight: the broker has not released the number.
+            return None
+        try:
+            channel.force_close()
+        except BaseException as exc:
+            if conn._transport is None or not conn._transport.connected:
+                channel.collect()
+            return exc
+        return None
+
+    def force_close_all(self, close_pool: bool = True) -> None:
+        items = self._take_snapshot_and_reset(close_pool)
+        if items is None:
+            return
+        if not close_pool:
+            for item in items:
+                if not callable(item):
+                    self._discard_stale_channel(item)
+            return
+
+        first_error: BaseException | None = None
         for item in items:
             if callable(item):
                 continue
-            if close_pool:
-                item.collect()
-            else:
-                self._discard_stale_channel(item)
+            error = self._close_channel_protocol(item)
+            if first_error is None:
+                first_error = error
+        if first_error is not None:
+            raise first_error
 
 
 ChannelPool = ThreadSafeChannelPool
@@ -1375,7 +1420,8 @@ class KombuConnection(kombu.Connection):
     def _do_close_self(self):
         pool = self._default_channel_pool
         if pool is not None:
-            pool.force_close_all()
+            # The whole connection is closed below, so per-channel CloseOk waits are unneeded.
+            pool._collect_all_local()
         self._default_channel_pool = None
         super()._do_close_self()
         self._default_channel = None

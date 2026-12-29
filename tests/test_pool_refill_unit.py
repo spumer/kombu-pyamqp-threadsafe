@@ -23,6 +23,7 @@ import pytest
 from amqp import RecoverableConnectionError, spec
 from amqp.exceptions import AMQPError
 from kombu.exceptions import ChannelLimitExceeded
+from vine import promise
 
 from kombu_pyamqp_threadsafe import (
     KombuConnection,
@@ -1587,3 +1588,428 @@ def test__replace__unbounded_pool__closes_channel_without_creating_slots(events,
     assert not channel.is_usable()
     assert len(pool._resource.queue) == 0
     assert len(pool._dirty) == 0
+
+
+# ====================
+# ThreadSafeChannelPool.force_close_all(): live-connection protocol close
+# ====================
+
+
+def _protocol_connection(events):
+    """A real low-level connection whose drain_events() answers the channel currently in wait()."""
+    low = _real_connection(events)
+    low._closing = []
+
+    def drain(timeout=None):
+        if not low._closing:
+            raise TimeoutError("no channel close is waiting")
+        channel = low._closing.pop(0)
+        channel._on_wait(channel)
+
+    low.drain_events = Mock(side_effect=drain)
+    return low
+
+
+def _answer_close_ok(channel):
+    channel.dispatch_method(spec.Channel.CloseOk, "", None)
+
+
+def _protocol_channel(connection, pool, *, on_wait=_answer_close_ok):
+    """Real ThreadSafeChannel driving the real AbstractChannel.wait()/dispatch_method() path."""
+    channel = _ObservedChannel(connection)
+    channel.is_open = True
+    channel.sent = []
+    channel._on_wait = on_wait
+
+    def send_method(sig, argsig, args, **kwargs):
+        channel.sent.append((sig, argsig, args))
+        wait = kwargs.get("wait")
+        if wait is not None:
+            connection._closing.append(channel)
+            return channel.wait(wait)
+        return promise()
+
+    channel.send_method = Mock(side_effect=send_method)
+    if pool is not None:
+        channel._bind_to_pool(pool)
+    return channel
+
+
+def test__force_close_all__live_connection__protocol_closes_opened_channels_and_keeps_standalone(
+    events, monkeypatch
+):
+    """Leased and free opened channels exchange Close/CloseOk; placeholders and standalone stay out."""
+    low = _protocol_connection(events)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(
+        connection,
+        "channel",
+        lambda: _protocol_channel(low, None),
+    )
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=POOL_LIMIT))
+
+    leased = pool.acquire(block=False)
+    returned = pool.acquire(block=False)
+    returned.release()
+    standalone = _protocol_channel(low, None)
+    standalone_id = standalone.channel_id
+    opened_ids = {leased.channel_id, returned.channel_id}
+    assert sum(callable(item) for item in pool._resource.queue) == 1
+
+    assert pool.force_close_all() is None
+
+    assert pool.closed
+    assert leased.sent == [CLOSE_FRAME]
+    assert returned.sent == [CLOSE_FRAME]
+    assert standalone.sent == []
+    assert opened_ids.isdisjoint(low.channels)
+    assert opened_ids.isdisjoint(low._used_channel_ids)
+    assert list(low._used_channel_ids) == [standalone_id]
+    assert low.channels[standalone_id] is standalone
+    assert connection._connection is low
+    assert low._transport.connected
+
+
+def test__force_close_all__waiter_parked__wakes_waiter_and_repeated_close_sends_no_frames(
+    events, monkeypatch
+):
+    """A waiter blocked behind a leased slot exits on close, and a second close writes nothing."""
+    low = _protocol_connection(events)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(
+        connection,
+        "channel",
+        lambda: _protocol_channel(low, None),
+    )
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    leased = pool.acquire(block=False)
+    parked = threading.Event()
+    original_wait = pool._cond.wait
+
+    def mark_wait(timeout=None):
+        parked.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(pool._cond, "wait", mark_wait)
+    outcome = []
+
+    def waiter():
+        try:
+            outcome.append(pool.acquire(block=True, timeout=2))
+        except Exception as exc:
+            outcome.append(exc)
+
+    waiter_thread = threading.Thread(target=waiter)
+    waiter_thread.start()
+    try:
+        assert parked.wait(timeout=1)
+        pool.force_close_all()
+    finally:
+        waiter_thread.join(timeout=2)
+
+    assert not waiter_thread.is_alive()
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], RuntimeError)
+    assert str(outcome[0]) == "Acquire on closed pool"
+    assert leased.sent == [CLOSE_FRAME]
+
+    pool.force_close_all()
+    assert leased.sent == [CLOSE_FRAME]
+
+
+def test__force_close_all__new_pool_acquire_during_cleanup__does_not_reuse_unconfirmed_channel_id(
+    events, monkeypatch
+):
+    """While an old channel waits for CloseOk, a new pool on the live connection takes another id."""
+    low = _protocol_connection(events)
+    entered_close = threading.Event()
+    resume_close = threading.Event()
+
+    def hold_close_ok(channel):
+        entered_close.set()
+        if not resume_close.wait(timeout=2):
+            pytest.fail("timed out waiting to resume the paused pool close")
+        _answer_close_ok(channel)
+
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    channels = iter(
+        [
+            lambda: _protocol_channel(low, None, on_wait=hold_close_ok),
+            lambda: _protocol_channel(low, None),
+        ]
+    )
+    monkeypatch.setattr(connection, "channel", next(channels))
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    old_channel = pool.acquire(block=False)
+    old_id = old_channel.channel_id
+    outcome = []
+
+    thread = threading.Thread(target=lambda: outcome.append(pool.force_close_all()))
+    thread.start()
+    try:
+        assert entered_close.wait(timeout=1)
+        new_pool = ThreadSafeChannelPool(connection, limit=1)
+        new_channel = new_pool.acquire(block=False)
+        try:
+            assert old_id in low._used_channel_ids
+            assert new_channel.channel_id != old_id
+        finally:
+            new_channel.release()
+    finally:
+        resume_close.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert outcome == [None]
+    assert old_id not in low._used_channel_ids
+
+
+@pytest.mark.parametrize("error", [TimeoutError("CloseOk timed out"), AMQPError("close rejected")])
+def test__force_close_all__first_close_fails_on_live_transport__propagates_error_keeps_number_and_closes_rest(
+    events, monkeypatch, error
+):
+    """An unconfirmed close keeps its channel id on the live connection; the rest still close."""
+    low = _protocol_connection(events)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    calls = 0
+
+    def open_channel():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _protocol_channel(low, None, on_wait=Mock(side_effect=error))
+        return _protocol_channel(low, None)
+
+    monkeypatch.setattr(connection, "channel", open_channel)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=2))
+    failing = pool.acquire(block=False)
+    following = pool.acquire(block=False)
+    failing_id = failing.channel_id
+
+    with pytest.raises(type(error), match=str(error)):
+        pool.force_close_all()
+
+    assert pool.closed
+    assert failing.sent == [CLOSE_FRAME]
+    assert failing_id in low._used_channel_ids
+    assert low.channels[failing_id] is failing
+    assert following.sent == [CLOSE_FRAME]
+    assert following.channel_id not in low._used_channel_ids
+    assert low._transport.connected
+
+    reopened = connection.channel()
+    assert reopened.channel_id != failing_id
+
+
+def test__force_close_all__transport_dies_during_close__stops_writing_and_collects_rest_locally(
+    events, monkeypatch
+):
+    """A socket break during the first close stops further writes; remaining channels are collected."""
+    transport = FakeTransport(events, connected=True)
+    low = _protocol_connection(events)
+    low._transport = transport
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    calls = 0
+
+    def break_socket(channel):
+        transport.connected = False
+        raise BrokenPipeError("socket closed")
+
+    def open_channel():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _protocol_channel(low, None, on_wait=break_socket)
+        return _protocol_channel(low, None)
+
+    monkeypatch.setattr(connection, "channel", open_channel)
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=2))
+    broken_channel = pool.acquire(block=False)
+    healthy = pool.acquire(block=False)
+    # _dirty is snapshotted before the free queue: the break happens on the first close.
+    healthy.release()
+
+    with pytest.raises(BrokenPipeError, match="socket closed"):
+        pool.force_close_all()
+
+    assert broken_channel.sent == [CLOSE_FRAME]
+    assert healthy.sent == []
+    assert healthy.connection is None
+    assert healthy.channel_id is None
+
+
+def test__force_close_all__closing_or_unopened_channel__does_not_collect_early_or_duplicate_frame(
+    events, monkeypatch
+):
+    """is_open=False or is_closing=True on a live transport does not prove the broker freed the id."""
+    low = _protocol_connection(events)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=2))
+
+    mid_close = _protocol_channel(low, None)
+    mid_close.is_closing = True
+    mid_open = _protocol_channel(low, None)
+    mid_open.is_open = False
+    pool._dirty.update({mid_close, mid_open})
+
+    assert pool.force_close_all() is None
+
+    assert mid_close.sent == []
+    assert mid_open.sent == []
+    assert mid_close.channel_id in low._used_channel_ids
+    assert mid_open.channel_id in low._used_channel_ids
+
+
+def test__connection_close__retires_pool_locally_without_waiting_for_channel_close_ok(
+    events, monkeypatch
+):
+    """KombuConnection._do_close_self() collects pool channels locally before closing the socket."""
+    low = _protocol_connection(events)
+    connection = _outer_connection(low)
+    monkeypatch.setattr(
+        connection,
+        "channel",
+        lambda: _protocol_channel(low, None),
+    )
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=2))
+    first = pool.acquire(block=False)
+    second = pool.acquire(block=False)
+    first_id, second_id = first.channel_id, second.channel_id
+    low.close = Mock(side_effect=lambda *args, **kwargs: low.collect())
+
+    connection.close()
+
+    assert pool.closed
+    assert connection._default_channel_pool is None
+    assert low.close.call_count == 1
+    assert first.sent == []
+    assert second.sent == []
+    assert first.channel_id is None
+    assert second.channel_id is None
+    assert first_id not in low._used_channel_ids
+    assert second_id not in low._used_channel_ids
+
+
+def test__force_close_all__lost_close_ok_with_real_amqp_handler__keeps_number_on_live_connection(
+    events, monkeypatch
+):
+    """Real py-amqp CloseOk handler frees the id only after dispatch_method delivers CloseOk."""
+    low = _protocol_connection(events)
+    reads = []
+
+    def drain(timeout=None):
+        reads.append(timeout)
+        if len(reads) == 1:
+            raise TimeoutError("CloseOk lost")
+        _answer_close_ok(channel)
+
+    monkeypatch.setattr(low, "drain_events", drain)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    monkeypatch.setattr(
+        connection, "channel", lambda: _protocol_channel(low, None, on_wait=None)
+    )
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    channel = pool.acquire(block=False)
+    claimed_id = channel.channel_id
+
+    with pytest.raises(TimeoutError, match="CloseOk lost"):
+        pool.force_close_all()
+
+    assert channel.sent == [CLOSE_FRAME]
+    assert claimed_id in low._used_channel_ids
+    assert low.channels[claimed_id] is channel
+    assert low._transport.connected
+
+    reopened = connection.channel()
+    assert reopened.channel_id != claimed_id
+
+
+def test__force_close_all__paused_open_completes_late__closes_channel_without_restoring_slot(
+    events, monkeypatch
+):
+    """An open paused across force_close_all() is discarded via Close/CloseOk on resume."""
+    low = _protocol_connection(events)
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    source = ChannelSource(connection)
+    monkeypatch.setattr(
+        connection,
+        "channel",
+        lambda: source() if source.opened or source.before_open else _protocol_channel(low, None),
+    )
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    real_channel = _protocol_channel(low, None)
+    source.outcomes = [real_channel]
+    thread, outcome, resume_open = _start_paused_acquire(pool, source)
+    try:
+        pool.force_close_all()
+        assert pool.closed
+        assert len(pool._resource.queue) == 0
+    finally:
+        resume_open.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert len(outcome) == 1
+    assert real_channel.sent == [CLOSE_FRAME]
+    assert real_channel.channel_id is None
+    assert len(pool._resource.queue) == 0
+    assert pool._in_flight == 0
+
+
+def test__force_close_all_without_closing_pool__paused_close_wakes_waiter_with_full_capacity(
+    events, monkeypatch
+):
+    """close_pool=False resets the generation up front; a waiter takes a fresh slot mid-close."""
+    low = _protocol_connection(events)
+    entered_close = threading.Event()
+    resume_close = threading.Event()
+
+    def hold_close_ok(channel):
+        entered_close.set()
+        if not resume_close.wait(timeout=2):
+            pytest.fail("timed out waiting to resume the reusable pool close")
+        _answer_close_ok(channel)
+
+    connection = KombuConnection("amqp://")
+    connection._connection = low
+    channels = iter(
+        [
+            lambda: _protocol_channel(low, None, on_wait=hold_close_ok),
+            lambda: _protocol_channel(low, None),
+        ]
+    )
+    monkeypatch.setattr(connection, "channel", next(channels))
+    pool = _register_pool(connection, ThreadSafeChannelPool(connection, limit=1))
+    old_channel = pool.acquire(block=False)
+    old_id = old_channel.channel_id
+    outcome = []
+
+    thread = threading.Thread(
+        target=lambda: outcome.append(pool.force_close_all(close_pool=False))
+    )
+    thread.start()
+    try:
+        assert entered_close.wait(timeout=1)
+        assert not pool.closed
+        assert _capacity_with_reservations(pool) == 1
+        fresh = pool.acquire(block=False)
+        try:
+            assert fresh.channel_id != old_id
+        finally:
+            fresh.release()
+    finally:
+        resume_close.set()
+        thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert outcome == [None]
+    assert _capacity_with_reservations(pool) == 1
+    _assert_full_usable_capacity(pool, low, 1)
