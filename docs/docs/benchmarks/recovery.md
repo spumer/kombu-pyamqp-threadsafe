@@ -110,6 +110,19 @@ Network Partition:
 | Network Partition Detection | < 200ms | ✅ 106ms |
 | Full Recovery | < 5s | ✅ 1.5s |
 
+## Channel pool recovery
+
+A successful reconnect does not tell you how many publishers can acquire a
+channel. The regression tests in `tests/test_pool_refill.py` keep the original
+pool reference and require every publisher to publish before any channel is
+returned. They measure the first publish after recovery separately from the
+reconnect itself. Run them on an isolated RabbitMQ with Management and Toxiproxy
+in both reading modes:
+
+```bash
+PYTEST_RABBITMQ_REQUIRE_MANAGEMENT=1 uv run pytest -o addopts= -q tests/test_pool_refill.py
+```
+
 ## Reproduction
 
 !!! warning "Requirements"

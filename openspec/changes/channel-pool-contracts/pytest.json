@@ -1,0 +1,145 @@
+{
+  "reconnect": [
+    "tests/test_pool_refill.py::test_saved_pool_serves_all_publishers_after_broker_close",
+    "tests/test_pool_refill.py::test_pool_refills_after_broker_close"
+  ],
+  "cycles": [
+    "tests/test_pool_refill.py::test_pool_reconnects_without_leaking_broker_channels"
+  ],
+  "recovery": [
+    "tests/test_pool_refill.py::test_pool_refills_after_teardown_bypassing_collect",
+    "tests/test_pool_refill.py::test_replacement_without_collect_preserves_full_capacity",
+    "tests/test_pool_refill.py::test_replacement_after_heartbeat_loss_preserves_full_capacity",
+    "tests/test_pool_refill_unit.py::test__connection_replaced_without_collect__held_old_channel_does_not_block_new_generation",
+    "tests/test_pool_refill_unit.py::test__connection_replaced_without_collect__free_usable_old_channel_is_not_handed_out",
+    "tests/test_pool_refill_unit.py::test__blocking_acquire_wakes_up_on_connection_replacement__does_not_wait_for_old_lease",
+    "tests/test_pool_refill.py::test_force_closed_free_channel_is_not_handed_out",
+    "tests/test_pool_refill_unit.py::test__prepare__dead_channel__replaced_by_a_new_channel_bound_to_the_pool"
+  ],
+  "handout": [
+    "tests/test_pool_refill_unit.py::test__acquire__paused_during_open_and_connection_replaced__stale_handout_rejected",
+    "tests/test_pool_refill_unit.py::test__acquire__paused_before_owner_change_and_connection_replaced__stale_handout_rejected",
+    "tests/test_pool_refill_unit.py::test__acquire__own_reconnect_discards_intermediate_channel_without_leak"
+  ],
+  "limit": [
+    "tests/test_pool_refill_unit.py::test__acquire__second_request_while_first_is_preparing_at_limit_1__rejected_without_extra_slot",
+    "tests/test_pool_refill_unit.py::test__late_and_repeated_release_from_retired_generation__new_generation_capacity_unchanged",
+    "tests/test_pool_refill_unit.py::test__release__usable_channel__goes_back_to_the_queue",
+    "tests/test_pool_refill_unit.py::test__release__dead_leased_channel__its_slot_goes_to_a_placeholder",
+    "tests/test_pool_refill_unit.py::test__release__dead_channel_that_is_not_leased__pool_is_left_unchanged"
+  ],
+  "rollback": [
+    "tests/test_pool_refill_unit.py::test__acquire__repeated_open_failures__full_capacity_and_no_extra_slot_after_recovery",
+    "tests/test_pool_refill_unit.py::test__acquire__change_owner_fails__slot_restored_and_full_capacity_available",
+    "tests/test_pool_refill_unit.py::test__release_binding_fails__no_channel_is_leased",
+    "tests/test_pool_refill.py::test_failed_replacement_keeps_its_slot_as_placeholder",
+    "tests/test_pool_refill_unit.py::test__acquire__replacement_of_a_placeholder_fails__no_slot_is_added",
+    "tests/test_pool_refill_unit.py::test__owner_and_cleanup_fail__reservation_is_returned",
+    "tests/test_pool_refill_unit.py::test__prepare__opening_the_replacement_fails__error_propagates_without_mutating_pool",
+    "tests/test_pool_refill_unit.py::test__acquire__opening_the_replacement_fails__pool_keeps_its_limit_in_slots",
+    "tests/test_pool_refill_unit.py::test__acquire__own_reconnect_force_close_fails__slot_restored_for_retry",
+    "tests/test_pool_refill_unit.py::test__acquire__same_generation_stale_channel_cleanup_fails__slot_restored"
+  ],
+  "subclass": [
+    "tests/test_pool_refill_unit.py::test__outer_collect__subclass_with_plain_collect_signature__closes_channels_and_detaches",
+    "tests/test_pool_refill_unit.py::test__outer_collect__repeated_before_reconnect__no_new_frames_or_channels",
+    "tests/test_pool_refill.py::test_saved_pool_restores_full_capacity_after_collect_with_plain_subclass"
+  ],
+  "typeerror": [
+    "tests/test_pool_refill_unit.py::test__outer_collect__subclass_collect_raises_own_type_error__propagates_without_retry"
+  ],
+  "teardown": [
+    "tests/test_pool_refill_unit.py::test_outer_collect_without_pool_opens_no_channels",
+    "tests/test_pool_refill.py::test_collect_closes_pool_channels_while_transport_is_alive",
+    "tests/test_pool_refill.py::test_mixed_cleanup_closes_channels_without_further_publishes",
+    "tests/test_pool_refill_unit.py::test__collect__close_pool_channels__frames_precede_the_socket_close",
+    "tests/test_pool_refill_unit.py::test__collect__channel_detached_by_close__still_gets_close_frame",
+    "tests/test_pool_refill_unit.py::test__collect__close_pool_channels_on_live_transport__one_close_frame_per_pool_channel",
+    "tests/test_pool_refill_unit.py::test__collect__without_close_pool_channels__no_close_frame",
+    "tests/test_pool_refill_unit.py::test__collect__cleared_channel_keeps_pool_origin"
+  ],
+  "transport": [
+    "tests/test_pool_refill.py::test_no_close_frame_reaches_a_dead_transport",
+    "tests/test_pool_refill.py::test_collect_survives_a_failed_close_frame_write",
+    "tests/test_pool_refill_unit.py::test__collect__close_frame_write_fails_on_first_channel__step_goes_on_and_nothing_raises",
+    "tests/test_pool_refill_unit.py::test__outer_collect__write_loss_triggers_nested_collect__remaining_channels_not_written",
+    "tests/test_pool_refill_unit.py::test__real_frame_writer_failure_during_close__cleanup_finishes_without_waiting",
+    "tests/test_pool_refill_unit.py::test__collect__close_pool_channels_on_dead_transport__no_close_frame"
+  ],
+  "shutdown": [
+    "tests/test_pool_refill_unit.py::test__connection_close__retires_pool_locally_without_waiting_for_channel_close_ok",
+    "tests/test_drainer_integration.py::TestRule2ErrorPropagation::test_intentional_close_is_not_resurrected_by_ensure"
+  ],
+  "growth": [
+    "tests/test_pool_refill.py::test_pool_resize_during_first_open_holds_strict_limit",
+    "tests/test_pool_refill_unit.py::test__acquire__resize_up_while_opening__holds_strict_limit_after_success",
+    "tests/test_pool_refill_unit.py::test__acquire__resize_up_then_open_fails__restores_both_slots_without_reconnect",
+    "tests/test_pool_refill_unit.py::test__blocking_acquire__kombu_setup_adds_slot__waiter_wakes",
+    "tests/test_pool_refill_unit.py::test__acquire__paused_during_open_and_connection_replaced__stale_handout_rejected"
+  ],
+  "repeated": [
+    "tests/test_pool_refill_unit.py::test__acquire__repeated_resize_up_with_two_opens__holds_final_limit_and_recovers_failed_open"
+  ],
+  "replacement": [
+    "tests/test_pool_refill.py::test_pool_replace_reopens_channel_without_reconnect_or_leak",
+    "tests/test_pool_refill_unit.py::test__replace__at_limit_one__restores_slot_for_a_new_channel",
+    "tests/test_pool_refill_unit.py::test__replace__multiple_leases__keeps_other_channels_and_strict_limit",
+    "tests/test_pool_refill_unit.py::test__replace__repeated_late_and_foreign_channel__capacity_and_channel_untouched",
+    "tests/test_pool_refill_unit.py::test__replace__unbounded_pool__closes_channel_without_creating_slots"
+  ],
+  "reservation": [
+    "tests/test_pool_refill_unit.py::test__replace__paused_close__reserves_slot_and_wakes_waiter_on_growth",
+    "tests/test_pool_refill_unit.py::test__replace__close_fails__propagates_error_and_restores_slot",
+    "tests/test_pool_refill_unit.py::test__replace__generation_reset_during_close__does_not_overfill_new_generation",
+    "tests/test_pool_refill_unit.py::test__replace__pool_closed_during_close__does_not_restore_slot",
+    "tests/test_pool_refill_unit.py::test__replace__real_channel_close_ok__reentrant_release_keeps_single_slot"
+  ],
+  "retire": [
+    "tests/test_pool_refill.py::test_pool_force_close_all_on_live_connection_opens_new_pool_without_504_or_leak",
+    "tests/test_pool_refill_unit.py::test__force_close_all__live_connection__protocol_closes_opened_channels_and_keeps_standalone",
+    "tests/test_pool_refill_unit.py::test__force_close_all__waiter_parked__wakes_waiter_and_repeated_close_sends_no_frames",
+    "tests/test_pool_refill_unit.py::test__force_close_all__new_pool_acquire_during_cleanup__does_not_reuse_unconfirmed_channel_id"
+  ],
+  "failures": [
+    "tests/test_pool_refill_unit.py::test__force_close_all__first_close_fails_on_live_transport__propagates_error_keeps_number_and_closes_rest",
+    "tests/test_pool_refill_unit.py::test__force_close_all__transport_dies_during_close__stops_writing_and_collects_rest_locally",
+    "tests/test_pool_refill_unit.py::test__force_close_all__closing_or_unopened_channel__does_not_collect_early_or_duplicate_frame",
+    "tests/test_pool_refill_unit.py::test__force_close_all__paused_open_completes_late__closes_channel_without_restoring_slot",
+    "tests/test_pool_refill_unit.py::test__force_close_all__lost_close_ok_with_real_amqp_handler__keeps_number_on_live_connection"
+  ],
+  "reset": [
+    "tests/test_pool_refill_unit.py::test__force_close_all_without_closing_pool__retains_capacity",
+    "tests/test_pool_refill_unit.py::test__force_close_all_without_closing_pool__paused_close_wakes_waiter_with_full_capacity",
+    "tests/test_pool_refill_unit.py::test__reusable_pool_reset__closes_live_channels_on_broker"
+  ],
+  "deadline": [
+    "tests/test_pool_refill_unit.py::test_pool_close_deadline_survives_unrelated_activity",
+    "tests/test_pool_refill.py::test_pool_replace_lost_close_ok_keeps_id_and_accounts_for_slot",
+    "tests/test_pool_refill.py::test_pool_force_close_all_lost_close_ok_keeps_channel_id_without_reconnect"
+  ],
+  "buffered": [
+    "tests/test_pool_refill_unit.py::test_pool_close_buffered_confirmation_needs_no_more_activity",
+    "tests/test_pool_refill_unit.py::test_pool_close_local_collection_is_not_close_ok"
+  ],
+  "previous": [
+    "tests/test_pool_refill_unit.py::test_pool_close_without_positive_timeout_keeps_waiting",
+    "tests/test_pool_refill.py::test_pool_replace_lost_close_ok_keeps_id_and_accounts_for_slot",
+    "tests/test_pool_refill.py::test_pool_force_close_all_lost_close_ok_keeps_channel_id_without_reconnect"
+  ],
+  "delayed": [
+    "tests/test_pool_refill_unit.py::test_pool_close_deadline_survives_unrelated_activity",
+    "tests/test_pool_refill.py::test_pool_replace_lost_close_ok_keeps_id_and_accounts_for_slot",
+    "tests/test_pool_refill.py::test_pool_force_close_all_lost_close_ok_keeps_channel_id_without_reconnect",
+    "tests/test_drainer_integration.py::TestFrameDeliveryViaDrainer::test_only_the_drainer_thread_reads_the_socket"
+  ],
+  "exhaustion": [
+    "tests/test_pool_refill.py::test_channel_id_exhaustion_keeps_sibling_alive"
+  ],
+  "finalization": [
+    "tests/test_pool_refill_unit.py::test_pool_close_timeout_does_not_send_second_close_on_teardown"
+  ],
+  "compatibility": [
+    "tests/test_pool_refill_unit.py::test_resize_preserves_shrink_and_unbounded_modes",
+    "tests/test_pool_refill_unit.py::test__unbounded_release__closes_broker_channel"
+  ]
+}

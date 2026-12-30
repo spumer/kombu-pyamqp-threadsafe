@@ -9,74 +9,35 @@ from contextlib import contextmanager
 import pytest
 
 import kombu_pyamqp_threadsafe
-from toxiproxy_client import Proxy, ToxiproxyClient, ToxiproxyConnectionError
-
-# ====================
-# Skip if no Toxiproxy
-# ====================
-
-
-def _toxiproxy_available() -> bool:
-    """Check if Toxiproxy is running."""
-    try:
-        client = ToxiproxyClient()
-        client.version()
-        return True
-    except ToxiproxyConnectionError:
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not _toxiproxy_available(),
-    reason="Toxiproxy not available (run: docker compose -f docker-compose.test.yml up -d)",
-)
-
-
-# ====================
-# Fixtures
-# ====================
-
-
-@pytest.fixture
-def toxiproxy():
-    """Toxiproxy client."""
-    return ToxiproxyClient()
-
-
-# rabbitmq_proxy fixture is defined in conftest.py (session-scoped)
-
-
-# ====================
-# Tests: Client API
-# ====================
+from toxiproxy_client import Proxy
 
 
 class TestToxiproxyClient:
     """Tests for Toxiproxy client basic operations."""
 
-    def test_version(self, toxiproxy) -> None:
+    def test_version(self, toxiproxy_client) -> None:
         """Verify server version can be retrieved."""
-        version = toxiproxy.version()
+        version = toxiproxy_client.version()
         assert "version" in version
         assert version["version"].startswith("2.")
 
-    def test_create_and_destroy_proxy(self, toxiproxy) -> None:
+    def test_create_and_destroy_proxy(self, toxiproxy_client) -> None:
         """Verify proxy can be created and destroyed."""
-        proxy = toxiproxy.create_proxy(
+        proxy = toxiproxy_client.create_proxy(
             name="test_proxy",
-            listen="0.0.0.0:25673",
+            listen="127.0.0.1:0",
             upstream="rabbitmq:5672",
         )
         assert proxy.name == "test_proxy"
         assert proxy.enabled is True
 
         # Verify it's in the list
-        proxies = toxiproxy.list_proxies()
+        proxies = toxiproxy_client.list_proxies()
         assert "test_proxy" in proxies
 
         # Destroy
         proxy.destroy()
-        proxies = toxiproxy.list_proxies()
+        proxies = toxiproxy_client.list_proxies()
         assert "test_proxy" not in proxies
 
     def test_add_and_remove_toxic(self, rabbitmq_proxy) -> None:
@@ -114,11 +75,11 @@ class TestNetworkFailures:
     """Tests for simulating network failures."""
 
     @pytest.fixture
-    def connection(self, rabbitmq_proxy):
+    def connection(self, rabbitmq_proxy, bench_dsn):
         """Connection through toxiproxy."""
         # Use the proxy port
         conn = kombu_pyamqp_threadsafe.KombuConnection(
-            "amqp://guest:guest@127.0.0.1:25672//",
+            bench_dsn,
             default_channel_pool_size=10,
         )
         yield conn
@@ -162,7 +123,7 @@ class TestNetworkFailures:
         finally:
             toxic.remove()
 
-    def test_timeout_toxic_blocks_connection(self, rabbitmq_proxy) -> None:
+    def test_timeout_toxic_blocks_connection(self, rabbitmq_proxy, bench_dsn) -> None:
         """Verify timeout toxic blocks new connections."""
         # Add timeout toxic (blocks all data)
         toxic = rabbitmq_proxy.add_toxic(
@@ -175,7 +136,7 @@ class TestNetworkFailures:
             # New connection should timeout
             with pytest.raises(Exception):  # OSError or similar
                 conn = kombu_pyamqp_threadsafe.KombuConnection(
-                    "amqp://guest:guest@127.0.0.1:25672//",
+                    bench_dsn,
                     transport_options={"connect_timeout": 1},
                 )
                 _ = conn.default_channel

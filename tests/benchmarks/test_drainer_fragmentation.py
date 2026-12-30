@@ -403,11 +403,11 @@ class TestDrainerFragmentedFrame:
         self,
         rabbitmq_bench_proxy_local,
         rabbitmq_clean_proxy_local,
-        rabbitmq_username,
-        rabbitmq_password,
+        bench_dsn,
+        rabbitmq_dsn,
     ) -> None:
-        consumer_dsn = f"amqp://{rabbitmq_username}:{rabbitmq_password}@127.0.0.1:25672/"
-        publisher_dsn = f"amqp://{rabbitmq_username}:{rabbitmq_password}@127.0.0.1:5672/"
+        consumer_dsn = bench_dsn
+        publisher_dsn = rabbitmq_dsn
         queue_name = f"frag_bench_{int(time.time())}"
 
         result = _run_fragmented_delivery(

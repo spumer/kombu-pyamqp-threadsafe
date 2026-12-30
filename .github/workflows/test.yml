@@ -35,18 +35,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     name: Python ${{ matrix.python-version }}
 
     services:
       rabbitmq:
-        image: rabbitmq:3.12
+        image: rabbitmq:3.12-management
         env:
           RABBITMQ_DEFAULT_USER: guest
           RABBITMQ_DEFAULT_PASS: guest
         ports:
+          - 15672
+      toxiproxy:
+        image: ghcr.io/shopify/toxiproxy:2.9.0
+        ports:
+          - 8474:8474
           - 5672
+          - 25672
 
     steps:
       - name: Checkout
@@ -60,11 +66,32 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
+      - name: Configure and verify both AMQP proxies
+        run: |
+          uv run python -c "
+          import os
+          from kombu import Connection
+          from toxiproxy_client import ToxiproxyClient
+          client = ToxiproxyClient(host='127.0.0.1', port=8474)
+          for name, listen, port in [('rabbitmq', 5672, 'AMQP_PORT'), ('rabbitmq_bench', 25672, 'BENCH_PORT')]:
+              client.get_or_create_proxy(name=name, listen=f'0.0.0.0:{listen}', upstream='rabbitmq:5672')
+              with Connection(hostname='127.0.0.1', port=int(os.environ[port]), connect_timeout=2) as conn:
+                  conn.ensure_connection(max_retries=14, interval_start=1, interval_step=0)
+          "
+        env:
+          AMQP_PORT: ${{ job.services.toxiproxy.ports['5672'] }}
+          BENCH_PORT: ${{ job.services.toxiproxy.ports['25672'] }}
+
       - name: Test package
         run: uv run poe test
         env:
           PYTEST_RABBITMQ_HOST: 127.0.0.1
-          PYTEST_RABBITMQ_PORT: ${{ job.services.rabbitmq.ports['5672'] }}
+          PYTEST_RABBITMQ_PORT: ${{ job.services.toxiproxy.ports['5672'] }}
+          PYTEST_RABBITMQ_BENCH_PORT: ${{ job.services.toxiproxy.ports['25672'] }}
+          PYTEST_RABBITMQ_MANAGEMENT_PORT: ${{ job.services.rabbitmq.ports['15672'] }}
+          PYTEST_RABBITMQ_REQUIRE_MANAGEMENT: "1"
+          TOXIPROXY_HOST: 127.0.0.1
+          TOXIPROXY_PORT: "8474"
 
       - name: Upload coverage
         uses: codecov/codecov-action@v4

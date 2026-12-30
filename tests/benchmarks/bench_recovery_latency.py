@@ -104,7 +104,7 @@ class TestRecoveryLatency:
     """
 
     @pytest.fixture
-    def toxiproxy_connection(self, request, rabbitmq_proxy):
+    def toxiproxy_connection(self, request, rabbitmq_proxy, bench_dsn):
         """Connection through Toxiproxy on port 25672.
 
         Indirect-parametrize opt-in, same convention as the `connection`
@@ -119,7 +119,7 @@ class TestRecoveryLatency:
             kwargs["transport_options"] = {"dedicated_drainer": True}
 
         conn = kombu_pyamqp_threadsafe.KombuConnection(
-            "amqp://guest:guest@127.0.0.1:25672//",
+            bench_dsn,
             default_channel_pool_size=100,
             **kwargs,
         )

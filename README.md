@@ -71,6 +71,42 @@ Use same channel to consume from all queues
 - To ensure all exceptions raised in expected context we bound channels to threads and dispatch received frames only in their own threads.
 
 
+## Channel pool lifecycle
+
+Keep a reference to `connection.default_channel_pool`, not to a channel from
+an earlier connection. After `ensure()` reconnects, the same pool can serve
+its full limit again. Each thread should borrow its own channel:
+
+```python
+from kombu import Producer
+
+pool = connection.default_channel_pool
+with pool.acquire(block=True, timeout=5) as channel:
+    Producer(channel).publish("ping", routing_key="tasks")
+```
+
+The acquisition timeout limits how long to wait for a free slot. Growing the
+pool with `resize()` counts channels still opening toward the new limit.
+
+- To discard a borrowed channel, call `pool.replace(channel)` and stop using
+  that channel. The next acquisition opens a replacement if needed.
+- To reset the pool but keep using it, call `pool.force_close_all(close_pool=False)`.
+  The default `pool.force_close_all()` retires the pool. Read
+  `connection.default_channel_pool` again to get a new one.
+- On a live connection, the pool waits for RabbitMQ to confirm channel closure
+  before reusing a channel number. With `dedicated_drainer=True` and a positive
+  `read_timeout`, each `Channel.CloseOk` wait during bounded replacement or pool
+  closure has its own deadline. This does not bound writes or the entire batch.
+  Without a positive timeout the wait can be indefinite. Legacy mode keeps its
+  socket timeout behavior.
+
+On `TimeoutError`, a bounded `replace()` restores the slot, but the channel
+number stays reserved. In dedicated mode a later allocation can reclaim it
+once the reply arrives. Repeated missing replies can exhaust `channel_max`
+(`amqp.exceptions.ResourceError`) even with free slots. The library leaves
+other channels running. Coordinate any reconnect with the other users of the
+connection.
+
 ## Dedicated drainer thread (optional)
 
 By default a connection reads frames off the socket lazily, inside whichever

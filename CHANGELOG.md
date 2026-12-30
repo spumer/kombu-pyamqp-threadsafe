@@ -1,3 +1,14 @@
+## Unreleased
+
+### Fix
+
+- Restore full channel pool capacity after reconnect, including for callers holding the original pool reference.
+- Keep `ThreadSafeConnection.collect(self)` overrides compatible during cleanup.
+- Count in-flight channel opens when increasing the pool limit.
+- Restore the slot when replacing a borrowed channel, even if closing it fails.
+- Close pooled channels on the broker before reusing their numbers on a live connection, avoiding RabbitMQ error 504.
+- In dedicated drainer mode, apply a positive `read_timeout` to each pool `Channel.CloseOk` wait. On timeout, raise `TimeoutError` without disconnecting other channels. Reclaim the number after a late reply.
+
 ## v0.7.1 (2026-07-16)
 
 ### Fix

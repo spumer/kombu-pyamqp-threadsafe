@@ -400,13 +400,12 @@ class TestDrainerShutdownLatency:
     def test_shutdown_latency_legacy_vs_dedicated_drainer(
         self,
         rabbitmq_proxy,
-        rabbitmq_username,
-        rabbitmq_password,
+        bench_dsn,
         cleanup_queues,
         benchmark_reporter,
     ) -> None:
         """Same methodology, two modes, same broker -- compare close() outcomes old vs new."""
-        dsn = f"amqp://{rabbitmq_username}:{rabbitmq_password}@127.0.0.1:25672/"
+        dsn = bench_dsn
 
         run_id = int(time.time())
         legacy_prefix = f"bench_shutdown_legacy_{run_id}"

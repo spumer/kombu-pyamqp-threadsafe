@@ -473,12 +473,16 @@ class TestCollectReleasesPoolChannels:
     rabbit, however, still sees it as open until rabbit's channel-limit is
     reached.
 
-    Fix: KombuConnection.collect() calls pool.force_close_all(close_pool=False)
-    before super().collect(), sending channel.close frames while the transport
-    is still alive.
+    Fix: KombuConnection.collect() asks the low-level connection collect() to
+    send a Channel.Close frame to every pooled channel while the transport is
+    still alive, and keeps the pool itself: a channel closed by the teardown
+    hands its slot back as an unopened placeholder, so the next transport finds
+    the pool at full capacity. The frames never came from
+    pool.force_close_all(close_pool=False): its collect_resource() hook is
+    empty in kombu 5.6.2.
     """
 
-    def test_collect_force_closes_outstanding_pool_channels(self, multi_channel_connection) -> None:
+    def test_collect_closes_outstanding_pool_channels(self, multi_channel_connection) -> None:
         """Verify Connection.collect() closes channels in pool._dirty.
 
         Without the fix, channels would remain open on rabbit's side until
@@ -499,12 +503,14 @@ class TestCollectReleasesPoolChannels:
         # before invoking obj.revive(default_channel).
         conn.collect()
 
-        # Channels closed (channel.close frame sent while transport was alive).
+        # Channels closed: the low-level collect() wrote each of them a Channel.Close
+        # frame on request of this collect(), then closed the socket.
         assert not ch1.is_open
         assert not ch2.is_open
-        # Pool drained, but not closed — ready for new acquires after reconnect.
+        # Outstanding channels are gone and their slots stay as unopened placeholders:
+        # the pool keeps its full capacity for the next transport.
         assert len(pool._dirty) == 0
-        assert pool._resource.qsize() == 0
+        assert len(pool._resource.queue) + len(pool._dirty) == pool.limit
         assert not pool.closed
 
     def test_pool_usable_after_collect(self, multi_channel_connection) -> None:

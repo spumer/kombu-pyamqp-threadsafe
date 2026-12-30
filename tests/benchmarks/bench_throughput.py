@@ -13,6 +13,7 @@ Target metrics (900 threads):
 
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import kombu
@@ -326,50 +327,45 @@ class TestChannelPoolThroughput:
 
         Tests the overhead of channel pool operations under load.
         """
-        connection = benchmark_connection
-        _ = connection.default_channel
+        pool = benchmark_connection.default_channel_pool
+        # Пока удерживаем все каналы, прогрев не может переиспользовать один и тот же.
+        with ExitStack() as warmup:
+            for _ in range(n_threads):
+                warmup.callback(pool.acquire().release)
+
+        start_time = 0.0
+
+        def start_timer():
+            nonlocal start_time
+            start_time = time.monotonic()
+
+        barrier = threading.Barrier(n_threads + 1, action=start_timer)
+
+        def worker():
+            samples = []
+            barrier.wait(timeout=THREAD_TIMEOUT)
+            for _ in range(n_iterations):
+                start = time.monotonic()
+                pool.acquire().release()
+                samples.append(time.monotonic() - start)
+            return time.monotonic(), samples
+
+        threads = [PropagatingThread(target=worker) for _ in range(n_threads)]
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=THREAD_TIMEOUT)
 
         result = ThroughputResult()
-        lock = threading.Lock()
-        barrier = threading.Barrier(n_threads + 1)
+        for thread in threads:
+            batch = thread.join(timeout=THREAD_TIMEOUT)
+            assert batch is not None, "Pool worker did not finish in time"
+            end_time, samples = batch
+            result.duration_seconds = max(result.duration_seconds, end_time - start_time)
+            result.total_messages += len(samples)
+            for latency in samples:
+                result.latencies.add(latency)
 
-        def worker(thread_id: int):
-            try:
-                barrier.wait(timeout=THREAD_TIMEOUT)
-
-                for i in range(n_iterations):
-                    start = time.monotonic()
-                    try:
-                        ch = connection.default_channel_pool.acquire()
-                        # Simulate brief work
-                        ch.release()
-                        latency = time.monotonic() - start
-
-                        with lock:
-                            result.total_messages += 1
-                            result.latencies.add(latency)
-
-                    except Exception:
-                        with lock:
-                            result.errors += 1
-
-            except Exception:
-                with lock:
-                    result.errors += 1
-
-        threads = [PropagatingThread(target=worker, args=(i,)) for i in range(n_threads)]
-
-        for t in threads:
-            t.start()
-
-        barrier.wait(timeout=THREAD_TIMEOUT)
-        start_time = time.monotonic()
-
-        for t in threads:
-            t.join(timeout=THREAD_TIMEOUT)
-
-        result.duration_seconds = time.monotonic() - start_time
-
+        assert result.total_messages == n_threads * n_iterations
         metrics = result.to_dict()
         benchmark_reporter.record(
             name="channel_pool_throughput",
