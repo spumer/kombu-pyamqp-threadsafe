@@ -13,7 +13,7 @@ import time
 
 import kombu
 import pytest
-from amqp import RecoverableChannelError, RecoverableConnectionError
+from amqp import RecoverableChannelError, RecoverableConnectionError, spec
 
 import kombu_pyamqp_threadsafe
 from testing import PropagatingThread
@@ -124,10 +124,13 @@ def test_teardown_timeout_still_recoverable(connection, declared_queue, monkeypa
     # wait, and with the shrunken window it will hit the timeout.
     original_send = channel.send_method
 
-    def slow_send_method(*args, **kwargs):
-        publisher_entered.set()
-        release_publisher.wait(timeout=2.0)
-        return original_send(*args, **kwargs)
+    def slow_send_method(method, *args, **kwargs):
+        # collect() отправляет Channel.Close через тот же метод и не должен ждать себя.
+        if method == spec.Basic.Publish:
+            publisher_entered.set()
+            if not release_publisher.wait(timeout=2.0):
+                pytest.fail("publisher was not released after collect()")
+        return original_send(method, *args, **kwargs)
 
     monkeypatch.setattr(channel, "send_method", slow_send_method)
     exceptions: list[BaseException] = []
