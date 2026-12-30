@@ -16,8 +16,8 @@ import amqp.exceptions
 import pytest
 
 import kombu_pyamqp_threadsafe
+from rabbitmq_management import management
 from testing import PropagatingThread
-from tests.test_rabbitmq_management import management
 from toxiproxy_client import toxic_timeout
 
 

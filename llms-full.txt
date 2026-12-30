@@ -514,7 +514,7 @@ AMQP channel just to test membership. Solution: count slots as
 **Custom Docker port mappings.** Set `PYTEST_RABBITMQ_PORT` (main proxy),
 `PYTEST_RABBITMQ_BENCH_PORT` (fault proxy, defaults to main listener port),
 `PYTEST_RABBITMQ_MANAGEMENT_PORT`, and `TOXIPROXY_PORT`. `bench_dsn` uses the
-published port, not the container listener. `test_rabbitmq_management.py`
+published port, not the container listener. `src/rabbitmq_management.py`
 provides the same probe/required-mode checks.
 
 **Toxiproxy upstream `127.0.0.1:5672` in GitHub Actions services.** Inside

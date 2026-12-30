@@ -34,7 +34,7 @@ from kombu_pyamqp_threadsafe import (
     ThreadSafeChannelPool,
     ThreadSafeConnection,
 )
-from tests.test_rabbitmq_management import management as _management
+from rabbitmq_management import management as _management
 from toxiproxy_client import (
     ToxiproxyAPIError,
     ToxiproxyClient,
